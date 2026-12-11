@@ -56,6 +56,25 @@ installer, no runtime, no account, no telemetry.
   turn it off) the aquarium stops drawing until you come back. A steady animation keeps the CPU
   and GPU out of their deepest sleep, which costs several watts on a laptop.
 
+### Run it
+
+Build it (see [Build from source](#build-from-source)); `target\release` then holds
+`pc-aquarium.exe` and `nettap.exe`. Double-click `pc-aquarium.exe` to open the aquarium in a
+window, or start it from a terminal with options:
+
+```
+pc-aquarium.exe --wallpaper                       # live wallpaper behind the desktop icons
+pc-aquarium.exe --wallpaper --monitor 2           # on the second screen only (--span: all screens)
+pc-aquarium.exe --wallpaper --scale 0.5 --fps 20  # lighter on the graphics card
+pc-aquarium.exe --fleet-demo                      # sample fleet, no endpoint needed
+pc-aquarium.exe --help                            # every option
+```
+
+- **As a wallpaper,** the fish icon in the notification area holds the settings, "Start as
+  wallpaper when Windows starts" and Quit. Double-click it to switch to a window.
+- **In a window,** keys work: W back to wallpaper, F11 fullscreen, P fleet look, Esc quit.
+- **Not sure what something means?** Hover the clay pot on the sand.
+
 ### Per-program traffic: the nettap helper
 
 Windows only tells administrators how many bytes each program moves. Rather than run the wallpaper
