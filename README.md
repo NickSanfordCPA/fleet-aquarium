@@ -78,7 +78,11 @@ traffic, and writes nothing but that file.
 ### Fleet endpoint
 
 The aquarium reads `GET http://<addr>/api/live` every 15 seconds (`--fleet ADDR`, default
-`127.0.0.1:8765`; `--no-fleet` turns it off). Any small local service can answer it. The shape:
+`127.0.0.1:8765`; `--no-fleet` turns it off).
+
+**Ready-made:** [`tools/fleet-endpoint`](tools/fleet-endpoint) has a small agent to run on each
+machine and a collector that serves this endpoint (Python and psutil, token-protected,
+read-only). Or answer it with any service of your own. The shape:
 
 ```json
 {
