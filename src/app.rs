@@ -14,7 +14,8 @@ use crate::scene::env::floor_height;
 use crate::scene::{self, Camera, SURFACE_Y};
 use crate::sim::World;
 use crate::sys::demo::Demo;
-use crate::sys::{self, procs, Category, Snapshot};
+use crate::sys::fleet::Fleet;
+use crate::sys::{self, procs, Category, FleetStyle, Snapshot};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
@@ -35,6 +36,22 @@ pub struct Options {
     pub scale: Option<f32>,
     pub ui_scale: Option<f32>,
     pub seed: u64,
+    /// Fleet fork: the fleet dashboard's address (host:port) for /api/live; `None` = no fleet fish.
+    pub fleet_addr: Option<String>,
+    pub fleet_style: FleetStyle,
+    /// Fleet fork: synthetic fleet data instead of the dashboard (for trying the styles).
+    pub fleet_demo: bool,
+}
+
+/// Fleet fork: "1.4 MB/s" style traffic text.
+pub fn fmt_rate(bps: f32) -> String {
+    if bps >= 1_000_000.0 {
+        format!("{:.1} MB/s", bps / 1_000_000.0)
+    } else if bps >= 1_000.0 {
+        format!("{:.0} KB/s", bps / 1_000.0)
+    } else {
+        format!("{:.0} B/s", bps)
+    }
 }
 
 enum Source {
@@ -78,6 +95,8 @@ pub struct Core {
     pub world: World,
     pub hud: Hud,
     source: Source,
+    /// Fleet fork: worker laptops, merged into each real snapshot.
+    fleet: Option<Fleet>,
     /// Başlangıçtan beri geçen süre (sn). Çift duyarlıklı: tek duyarlıklı sayaç günler
     /// sonra kare süresinden iri adımlara düşer ve zaman takılırdı.
     pub time: f64,
@@ -126,6 +145,7 @@ impl Core {
             hud.help = 0.0;
         }
         let source = if opts.demo { Source::Demo { demo: Box::new(Demo::new(opts.seed)), acc: 10.0 } } else { real_source() };
+        let fleet = if opts.fleet_demo { Some(Fleet::spawn_demo(opts.fleet_style)) } else { opts.fleet_addr.clone().map(|a| Fleet::spawn(a, opts.fleet_style)) };
         sys::memory_mark("dünya ve veri kaynağı", "world and data source");
         let painter = Painter::new();
         sys::memory_mark("yazı tipleri", "fonts");
@@ -137,6 +157,7 @@ impl Core {
             world,
             hud,
             source,
+            fleet,
             time: 0.0,
             drift: 0.0,
             hour_fixed: opts.hour,
@@ -153,6 +174,21 @@ impl Core {
             primed: false,
             seed: opts.seed,
         }
+    }
+
+    /// Fleet fork: next presentation for the fleet machines (colored → lionfish → octopus → mixed).
+    pub fn cycle_fleet_style(&mut self) {
+        let Some(fleet) = &self.fleet else { return };
+        let next = fleet.style.lock().map(|s| s.next()).unwrap_or(FleetStyle::Color);
+        fleet.set_style(next);
+        let style = self.hud.t(match next {
+            FleetStyle::Color => Msg::StyleColor,
+            FleetStyle::Unique => Msg::StyleUnique,
+            FleetStyle::Octopus => Msg::StyleOctopus,
+            FleetStyle::Mixed => Msg::StyleMixed,
+        });
+        let text = lang::fill(self.hud.t(Msg::FleetLook), &[style]);
+        self.hud.say(text);
     }
 
     pub fn is_demo(&self) -> bool {
@@ -251,6 +287,9 @@ impl Core {
     pub fn screen_pos_of(&self, key: &str) -> Option<(f32, f32)> {
         let (w, h) = self.out_size();
         let cam = self.camera();
+        if key.eq_ignore_ascii_case("pot") {
+            return cam.project(crate::scene::env::pot_center().0, w as f32, h as f32).map(|p| (p.0.x, p.0.y));
+        }
         let f = self.world.fish.iter().find(|f| f.info.key.eq_ignore_ascii_case(key))?;
         cam.project(f.pos, w as f32, h as f32).map(|p| (p.0.x, p.0.y))
     }
@@ -288,6 +327,13 @@ impl Core {
                 self.hud.toast(text, ToastKind::Grew);
             }
         }
+        // Fleet fork: unusual traffic gets a notice as well as red bubbles.
+        for (key, bps) in std::mem::take(&mut self.world.alarms) {
+            if let Some(name) = self.known.get(&key) {
+                let text = lang::fill(self.hud.t(Msg::UnusualTraffic), &[name, &fmt_rate(bps)]);
+                self.hud.toast(text, ToastKind::Alarm);
+            }
+        }
     }
 
     /// Tanılama: örnek verideki bir programın belleğini (MB) değiştirir. Örnek veride değilse ya
@@ -306,13 +352,21 @@ impl Core {
                 while let Ok(s) = rx.try_recv() {
                     last = Some(s);
                 }
+                // Fleet fork: worker laptops swim with this machine's programs.
+                if let (Some(snap), Some(fleet)) = (last.as_mut(), &self.fleet) {
+                    snap.entries.extend(fleet.entries());
+                }
                 last
             }
             Source::Demo { demo, acc } => {
                 *acc += dt;
                 if *acc >= 1.5 {
                     *acc = 0.0;
-                    Some(demo.step(1.5))
+                    let mut snap = demo.step(1.5);
+                    if let Some(fleet) = &self.fleet {
+                        snap.entries.extend(fleet.entries());
+                    }
+                    Some(snap)
                 } else {
                     None
                 }
@@ -337,6 +391,8 @@ impl Core {
         // ülkeye bağlı balıklar vurgulanır.
         let over_panel = self.hud.over_panel(self.cursor);
         self.world.hovered = if over_panel { None } else { self.cursor.and_then(|c| self.world.pick(&cam, c.0, c.1, w as f32, h as f32)) };
+        // Fleet fork: the clay pot explains the aquarium (only when no fish is in the way).
+        self.world.pot_hovered = !over_panel && self.world.hovered.is_none() && self.cursor.map(|c| self.world.over_pot(&cam, c.0, c.1, w as f32, h as f32)).unwrap_or(false);
         self.world.highlight = match self.hud.flag_hover {
             Some(hud::FlagHover::Country(code)) if over_panel => Some(code),
             _ => None,
@@ -357,7 +413,17 @@ impl Core {
     /// Ekran görüntüsü için: ilk veriyi bekler, sonra balıklar yerleşsin diye zamanı ileri sarar.
     pub fn warm_up(&mut self, seconds: f32) {
         if let Source::Real { rx, .. } = &self.source {
-            if let Ok(snap) = rx.recv_timeout(Duration::from_secs(6)) {
+            if let Ok(mut snap) = rx.recv_timeout(Duration::from_secs(6)) {
+                if let Some(fleet) = &self.fleet {
+                    // Give the fleet feed a moment for its first read.
+                    for _ in 0..30 {
+                        if !fleet.entries().is_empty() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    snap.entries.extend(fleet.entries());
+                }
                 self.apply(snap);
             }
         } else if let Source::Demo { acc, .. } = &mut self.source {

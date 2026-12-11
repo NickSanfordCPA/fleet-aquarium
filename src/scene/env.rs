@@ -468,6 +468,16 @@ fn lathe(mb: &mut Mb, profile: &[(f32, f32)], xf: Mat4, col: &dyn Fn(f32, f32) -
     }
 }
 
+/// Fleet fork: where the clay pot lies (hovering it shows the legend).
+pub const POT_XZ: (f32, f32) = (-2.4, -3.9);
+
+/// Fleet fork: middle of the pot lying on its side, and a radius that covers it.
+pub fn pot_center() -> (Vec3, f32) {
+    let (x, z) = POT_XZ;
+    // The pot lies on its side with its belly over the anchor point.
+    (Vec3::new(x, floor_height(x, z) + 0.4, z), 1.25)
+}
+
 fn amphora(mb: &mut Mb, obstacles: &mut Vec<Obstacle>, x: f32, z: f32) {
     let ground = floor_height(x, z);
     let xf = Mat4::from_translation(Vec3::new(x, ground + 0.36, z)) * Mat4::from_rotation_y(0.7) * Mat4::from_rotation_z(1.2) * Mat4::from_translation(Vec3::new(0.0, -1.0, 0.0));
@@ -627,7 +637,7 @@ pub fn build(seed: u64) -> Scenery {
     tube_sponges(&mut mb, &mut obstacles, 9.9, -5.2, hex(0x8f4fd0), seed * 3 + 1);
     tube_sponges(&mut mb, &mut obstacles, -9.3, -8.8, hex(0xe0b020), seed * 3 + 2);
     let anemone_pos = anemone(&mut mb, 4.4, -3.4, seed * 5 + 9);
-    amphora(&mut mb, &mut obstacles, -2.4, -3.9);
+    amphora(&mut mb, &mut obstacles, POT_XZ.0, POT_XZ.1);
     starfish(&mut mb, 1.2, -1.6, 0.32, 0.3, hex(0xd8482a));
     starfish(&mut mb, -5.8, -2.6, 0.26, 1.1, hex(0xe08a2a));
     starfish(&mut mb, 8.1, -2.3, 0.28, 2.0, hex(0xb83a6a));

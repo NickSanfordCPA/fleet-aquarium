@@ -79,6 +79,11 @@ Kullanım: pc-aquarium [seçenekler]
   --lang KOD         Arayüz dili: en, tr, de, fr, es, it, pt, ru (verilmezse Windows'unki)
   --shot DOSYA.png   Pencere açmadan tek kare çizip kaydet (--size GxY, --warm SANİYE)
   /s                 Ekran koruyucu olarak çalış (dosyayı .scr diye kopyalayınca)
+  --fleet ADRES      Filo panosu adresi (/api/live), varsayılan 127.0.0.1:8765
+  --no-fleet         Filo makinelerini gösterme
+  --fleet-style STİL color, unique, octopus ya da mixed (varsayılan unique); P tuşu değiştirir
+  --fleet-demo       Filo panosu yerine örnek filo verisi kullan
+  --idle-pause DK    Bu kadar dakika girdi yoksa çizimi durdur (varsayılan 3; 0 = kapalı)
 
 Tuşlar: L etiketler, H panel, T gün/gece, D demo, W duvar kâğıdı, F11 tam ekran,
         M ekran, S görüntü kaydet, G dil, Esc çıkış. Sol tık yem atar, sağ tık ürkütür
@@ -101,6 +106,11 @@ Usage: pc-aquarium [options]
   --lang CODE        Interface language: en, tr, de, fr, es, it, pt, ru (Windows' own by default)
   --shot FILE.png    Render one frame without opening a window (--size WxH, --warm SECONDS)
   /s                 Run as a screensaver (when the file is copied as .scr)
+  --fleet ADDR       Fleet dashboard address for /api/live, 127.0.0.1:8765 by default
+  --no-fleet         Don't show the fleet machines
+  --fleet-style S    color, unique, octopus or mixed (unique by default); the P key cycles it
+  --fleet-demo       Use sample fleet data instead of the fleet dashboard
+  --idle-pause MIN   Stop drawing after this many minutes without input (3 by default; 0 = off)
 
 Keys: L labels, H panel, T time of day, D demo, W wallpaper, F11 fullscreen,
       M screen, S save image, G language, Esc quit. Left click feeds, right click startles
@@ -165,6 +175,8 @@ struct Cli {
     trace: Option<String>,
     /// Tanılama: kare sınırını yenilemeye kilitleme, yalnızca zamanlayıcı kullan (karşılaştırma için).
     timer_pacing: bool,
+    /// Fleet fork: stop drawing after this many seconds without keyboard or mouse input.
+    idle_pause: Option<f32>,
 }
 
 fn parse_args() -> Result<Option<Cli>, String> {
@@ -181,7 +193,8 @@ fn parse_args() -> Result<Option<Cli>, String> {
     }
     let mut cli = Cli {
         mode: Mode::Window,
-        opts: Options { demo: false, hour: None, tod: saved.tod, labels: saved.labels, panel: saved.panel, help: true, scale: None, ui_scale: None, seed: 20261208 },
+        opts: Options { demo: false, hour: None, tod: saved.tod, labels: saved.labels, panel: saved.panel, help: true, scale: None, ui_scale: None, seed: 20261208, fleet_addr: Some(sys::fleet::DEFAULT_URL.to_string()), fleet_style: sys::FleetStyle::Unique, fleet_demo: false },
+        idle_pause: Some(180.0),
         shot: None,
         gallery: None,
         focus: None,
@@ -302,6 +315,18 @@ fn parse_args() -> Result<Option<Cli>, String> {
                 return Ok(None);
             }
             "--no-throttle" => cli.no_throttle = true,
+            // Fleet fork.
+            "--fleet" => cli.opts.fleet_addr = Some(value("--fleet")?),
+            "--no-fleet" => cli.opts.fleet_addr = None,
+            "--fleet-demo" => cli.opts.fleet_demo = true,
+            "--fleet-style" => {
+                let v = value("--fleet-style")?;
+                cli.opts.fleet_style = sys::FleetStyle::parse(&v).ok_or_else(|| format!("--fleet-style: expected color, unique, octopus or mixed, got '{v}'"))?;
+            }
+            "--idle-pause" => {
+                let minutes = number(value("--idle-pause")?, "--idle-pause")?;
+                cli.idle_pause = if minutes > 0.0 { Some(minutes * 60.0) } else { None };
+            }
             "--toggle-lang" => cli.toggle_lang = true,
             "--trace" => cli.trace = Some(value("--trace")?),
             "--timer-pacing" => cli.timer_pacing = true,
@@ -792,6 +817,8 @@ struct App {
     fps: f32,
     slow: u32,
     hidden: bool,
+    /// Fleet fork: drawing stopped because the user is away (see `Cli::idle_pause`).
+    paused: bool,
     left_tap: Tap,
     middle_tap: Tap,
     saver_origin: Option<(f64, f64)>,
@@ -867,6 +894,7 @@ impl App {
             fps: 0.0,
             slow: 0,
             hidden: false,
+            paused: false,
             left_tap: Tap::default(),
             middle_tap: Tap::default(),
             saver_origin: None,
@@ -1184,6 +1212,10 @@ impl App {
         if self.hidden {
             return Duration::from_millis(200);
         }
+        // Fleet fork: while paused, wake once a second only to look for input.
+        if self.paused {
+            return Duration::from_millis(1000);
+        }
         if self.mode == Mode::Wallpaper {
             if self.covered && !self.cli.no_throttle {
                 return Duration::from_millis(500);
@@ -1282,6 +1314,19 @@ impl App {
                 // Öz sınama: aygıtı bilerek yok et; uygulama kendini yeniden başlatmalı.
                 self.selftest_done = true;
                 core.gpu.device.destroy();
+            }
+        }
+        // Fleet fork: idle pause. With no keyboard or mouse input for `idle_pause` seconds nothing
+        // is simulated or drawn: the last frame stays on screen and the GPU and CPU package can
+        // drop to idle (on a test laptop a steady animation kept the CPU package about 7 W above idle).
+        if let (Some(limit), false) = (self.cli.idle_pause, self.mode == Mode::Saver) {
+            let pause = sys::idle_seconds() >= limit;
+            if pause != self.paused {
+                self.paused = pause;
+                note!("{}", "{}", if pause { "idle: drawing paused" } else { "input: drawing resumed" });
+            }
+            if self.paused {
+                return;
             }
         }
         let mut marks = [now; 6];
@@ -1687,6 +1732,12 @@ impl ApplicationHandler<UserEvent> for App {
                         // Dil: sıradaki dile geçer (Windows'un diline dönüş simge menüsündedir).
                         "g" => self.command(el, TrayCmd::Language(lang::current().next().index() as u8 + 1)),
                         "q" => el.exit(),
+                        // Fleet fork: cycle how the fleet machines are drawn.
+                        "p" => {
+                            if let Some(core) = &mut self.core {
+                                core.cycle_fleet_style();
+                            }
+                        }
                         "?" => {
                             if let Some(core) = &mut self.core {
                                 core.hud.help = 14.0;

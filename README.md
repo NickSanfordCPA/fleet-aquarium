@@ -35,6 +35,83 @@ PC Aquarium is a live picture of your computer. It runs as a **live wallpaper be
 icons**, as a window, fullscreen, or as a screensaver. It is one small `.exe` written in Rust: no
 installer, no runtime, no account, no telemetry.
 
+> **This is fleet-aquarium, a fork of [PC Aquarium](https://github.com/ahmtsahin/pc-aquarium) by
+> Ahmet Sahin.** It adds the other computers you look after (a "fleet") to the tank, makes the
+> bubbles show how much a program is sending and receiving, and warns when one suddenly starts
+> streaming. Everything else is the original program. See [What the fork adds](#what-the-fork-adds).
+
+## What the fork adds
+
+- **Fleet fish.** Each machine your fleet endpoint reports swims as a lionfish (or, with
+  `--fleet-style color|octopus|mixed`, a coloured fish or an octopus). Its size is the machine's
+  memory in use, its speed the CPU load; each machine gets its own colour and pattern.
+- **Dead fish.** A machine reported offline stays in the tank, belly-up and grey. Hover it to see
+  since when.
+- **Bubbles mean traffic.** A program releases bubbles in proportion to its bytes per second. When
+  its traffic jumps to 8 times its own normal and above 1 MB/s, its bubbles turn red and a notice
+  names it: an early cue that something has started streaming data somewhere.
+- **The clay pot explains everything.** Hover the pot on the sand for a legend of what every part
+  of the tank means, including the mouse actions and keys. Translated into all eight languages.
+- **Idle pause.** After `--idle-pause` minutes without keyboard or mouse input (3 by default, 0 to
+  turn it off) the aquarium stops drawing until you come back. A steady animation keeps the CPU
+  and GPU out of their deepest sleep, which costs several watts on a laptop.
+
+### Per-program traffic: the nettap helper
+
+Windows only tells administrators how many bytes each program moves. Rather than run the wallpaper
+as administrator, a small helper, `nettap.exe`, reads the kernel's network events (ETW, the same
+source Resource Monitor uses) and writes bytes per second per process to
+`%ProgramData%\FleetAquarium\nettap.json` every 2 seconds. The aquarium only reads that file.
+Without the helper, bubbles fall back to counting connections, as in the original.
+
+Install it once from an elevated PowerShell; it runs as a scheduled task at startup and is copied
+to `C:\Program Files\FleetAquarium`, which only administrators can change:
+
+```
+powershell -ExecutionPolicy Bypass -File tools\install-nettap.ps1 -Exe target\release\nettap.exe
+powershell -ExecutionPolicy Bypass -File tools\install-nettap.ps1 -Uninstall
+```
+
+The helper sees only byte counts and process ids, never the contents or the addresses of the
+traffic, and writes nothing but that file.
+
+### Fleet endpoint
+
+The aquarium reads `GET http://<addr>/api/live` every 15 seconds (`--fleet ADDR`, default
+`127.0.0.1:8765`; `--no-fleet` turns it off). Any small local service can answer it. The shape:
+
+```json
+{
+  "machines": [
+    {
+      "id": "node-1",            "label": "Node 1",
+      "is_self": false,          "status": "online",
+      "cpu_pct": 12.5,           "mem_used_gb": 7.9,      "mem_total_gb": 31.6,
+      "net_rx_bps": 2400.0,      "net_tx_bps": 600.0,
+      "cpu_temp_c": 52.0,        "cpu_w": 9.5,            "gpu_pct": 3.0
+    }
+  ]
+}
+```
+
+- `id` is required; everything else is optional. `label` is the name shown in the tank.
+- `is_self: true` marks the computer running the aquarium; it is skipped, because its programs are
+  already the fish.
+- `status` is `online`, `offline` (the fish dies) or `error` (numbers could not be read; the fish
+  keeps its last values).
+- Rates are bytes per second for the whole machine. Temperature, power and GPU only appear on the
+  fish's card.
+
+Colours and patterns are handed out in order of `id`. To pin them, create
+`%APPDATA%\FleetAquarium\fleet.json`:
+
+```json
+{ "machines": { "node-1": { "color": "#ff3020", "pattern": 1 } } }
+```
+
+Patterns run from 1 to 5. To try the looks without an endpoint, start with `--fleet-demo`: five
+sample machines, one of them offline and one streaming every three minutes.
+
 ## What am I looking at?
 
 - 🐋 **Size is memory.** A browser holding 3 GB is a humpback whale. A 3 MB helper is a sardine.
@@ -185,8 +262,9 @@ Numbers, country names and the names of Windows' own programs follow the languag
 
 ## Download
 
-Download the zip from the [latest release](../../releases/latest), unzip it and double click
-`pc-aquarium.exe`. There is nothing to install.
+This fork is published as source only: [build it yourself](#build-from-source) (one `cargo build`).
+The original PC Aquarium, without the fleet additions, has a ready-made download on
+[its releases page](https://github.com/ahmtsahin/pc-aquarium/releases/latest).
 
 - **Requires** Windows 10 or 11 (64-bit) and a graphics card with Vulkan or DirectX 12.
 - **Unzip it first.** It also runs straight from inside the zip, but "start with Windows" would
@@ -373,6 +451,9 @@ Measured on an AMD Radeon 780M (integrated graphics) at 1920×1080:
 - Across several monitors the frame timing follows the main display.
 
 ## Credits
+
+PC Aquarium was created by [Ahmet Sahin](https://github.com/ahmtsahin/pc-aquarium). The fleet,
+traffic, legend and idle-pause additions in this fork are by Nick Sanford.
 
 Country lookup uses the free IP to Country Lite database by [DB-IP](https://db-ip.com),
 licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

@@ -48,7 +48,11 @@ pub fn paint(sp: &Species, eye_uv: [f32; 4]) -> FishTextures {
             let yn = (py as f32 + 0.5) / n as f32;
             let u = saturate((xn - BODY_U0) / (BODY_U1 - BODY_U0));
             let v = saturate((yn - BODY_V0) / (BODY_V1 - BODY_V0));
-            skins[py * n + px] = if sp.id == SpeciesId::Manta { manta_skin(u, v, seed) } else { body_skin(sp, u, v, eye_uv, seed) };
+            skins[py * n + px] = match sp.id {
+                SpeciesId::Manta => manta_skin(u, v, seed),
+                SpeciesId::Octopus => octopus_skin(u, v, seed),
+                _ => body_skin(sp, u, v, eye_uv, seed),
+            };
         }
     }
     // Yüzgeç karoları.
@@ -233,7 +237,9 @@ fn body_skin(sp: &Species, u: f32, v: f32, eye_uv: [f32; 4], seed: u32) -> Skin 
         SpeciesId::Grouper => grouper_body(u, v, ys, seed),
         SpeciesId::Shark => shark_body(u, ys, n_lo),
         SpeciesId::Whale => whale_body(u, v, ys, n_lo, seed),
-        SpeciesId::Manta => unreachable!(),
+        SpeciesId::Chromis => chromis_body(u, ys, n_lo),
+        SpeciesId::Lionfish => lionfish_body(u, ys, n_lo, seed),
+        SpeciesId::Manta | SpeciesId::Octopus => unreachable!(),
     };
     // İnce deri dokusu.
     s.shade(0.95 + 0.1 * n_hi);
@@ -561,6 +567,80 @@ fn manta_skin(u: f32, v: f32, seed: u32) -> Skin {
 }
 
 // ---------------------------------------------------------------------------
+// Fleet fork bodies
+// ---------------------------------------------------------------------------
+
+/// Pale, almost neutral grey-white with soft countershading: the machine tint supplies the colour.
+fn chromis_body(u: f32, ys: f32, n: f32) -> Skin {
+    let back = hex(0xa9b0b5);
+    let flank = hex(0xdfe3e5);
+    let belly = hex(0xf4f5f4);
+    let back_t = smoothstep(0.25, 0.7, ys);
+    let mut s = Skin::new(countershade(ys, mul3(back, 0.9 + 0.2 * n), flank, belly, 0.5, -0.5));
+    // A faint darker edge on each scale row keeps it from looking like plastic.
+    let rows = 0.5 + 0.5 * (ys * 30.0 + u * 4.0).sin();
+    s.shade(1.0 - 0.05 * rows * smoothstep(0.2, 0.3, u));
+    s.silver = 0.3 * (1.0 - back_t * 0.6);
+    s.rough = lerp(0.3, 0.4, back_t);
+    s
+}
+
+/// Lionfish: wavy maroon and cream vertical bands, thinner bands on the head.
+fn lionfish_body(u: f32, ys: f32, n: f32, seed: u32) -> Skin {
+    let maroon = hex(0x7e2418);
+    let cream = hex(0xf0e2cf);
+    let warp = (fbm2(u * 5.0, ys * 2.0, 3, seed + 31) - 0.5) * 0.9;
+    let freq = lerp(70.0, 42.0, smoothstep(0.1, 0.35, u));
+    let band = 0.5 + 0.5 * (u * freq + ys * 1.2 + warp * 3.0).sin();
+    let mut s = Skin::new(mix3(cream, maroon, smoothstep(0.35, 0.65, band)));
+    // Thin dark hairline between bands.
+    s.tint(hex(0x2a0c08), (1.0 - smoothstep(0.03, 0.1, (band - 0.5).abs())) * 0.35);
+    s.shade(0.9 + 0.2 * n);
+    s.tint(hex(0xf6efe6), smoothstep(-0.55, -0.85, ys) * 0.5);
+    s.silver = 0.04;
+    s.rough = 0.45;
+    s
+}
+
+/// Octopus: u < 0.5 is the mantle and head (u*2 along it), u >= 0.5 the arms ((u-0.5)*2 along
+/// an arm). Pale mottled skin with raised papillae, so the machine tint gives the colour; the
+/// arms' undersides carry two rows of cream suckers.
+fn octopus_skin(u: f32, v: f32, seed: u32) -> Skin {
+    let arm = u >= 0.5;
+    let t = if arm { (u - 0.5) * 2.0 } else { u * 2.0 };
+    let n = fbm2(t * 7.0, v * 5.0, 4, seed);
+    let spots = fbm2(t * 38.0, v * 22.0, 2, seed + 5);
+    let base = hex(0xd8c2b6);
+    let dark = hex(0x8c6a5e);
+    let mut s = Skin::new(mix3(base, dark, smoothstep(0.42, 0.75, n) * 0.75));
+    // Papillae: small raised pale bumps.
+    let pap = smoothstep(0.66, 0.74, spots);
+    s.tint(hex(0xf2e4da), pap * 0.6);
+    s.height = (n - 0.5) * 0.4 + pap * 0.6;
+    if arm {
+        // Underside (v near 1): cream suckers in two staggered rows, smaller toward the tip.
+        let under = smoothstep(0.55, 0.8, v);
+        s.tint(hex(0xeedad0), under * 0.75);
+        let rows = 26.0 + 30.0 * t;
+        let cell = (t * rows).fract();
+        let row_v = if (t * rows) as i32 % 2 == 0 { 0.82 } else { 0.94 };
+        let r = lerp(0.32, 0.18, t);
+        let d = (((cell - 0.5) / r).powi(2) + ((v - row_v) / 0.07).powi(2)).sqrt();
+        let sucker = (1.0 - smoothstep(0.75, 1.0, d)) * under;
+        let rim = (1.0 - smoothstep(0.05, 0.25, (d - 0.8).abs())) * under;
+        s.tint(hex(0xf7ece4), sucker * 0.8);
+        s.tint(hex(0x9b7d72), rim * 0.4);
+        s.height += sucker * 0.5 - rim * 0.3;
+    } else {
+        // Slightly darker crown on top of the mantle.
+        s.shade(1.0 - 0.18 * smoothstep(0.6, 0.0, v));
+    }
+    s.silver = 0.02;
+    s.rough = 0.36 - 0.08 * pap;
+    s
+}
+
+// ---------------------------------------------------------------------------
 // Yüzgeçler
 // ---------------------------------------------------------------------------
 
@@ -617,6 +697,13 @@ fn fin_style(id: SpeciesId, tile: u32) -> FinStyle {
         (Whale, TILE_PECTORAL) => solid(0x9c9e9c, 0xd9dad8),
         (Whale, _) => solid(0x2a2e34, 0x1d2025),
         (Manta, _) => solid(0x14171b, 0x14171b),
+        // Fleet fork. Chromis fins stay pale so the machine tint colours them too.
+        (Chromis, TILE_CAUDAL) => edge(style(0xc9ced2, 0xe3e6e8, 20.0, 0.62, 0.93), 0x7d858b, 0.08),
+        (Chromis, _) => style(0xc4c9cd, 0xe1e4e6, 18.0, 0.55, 0.9),
+        (Lionfish, TILE_PECTORAL) => style(0x8a2a1e, 0xf2e6d8, 16.0, 0.35, 0.95),
+        (Lionfish, TILE_DORSAL) => style(0x7a2419, 0xefe2d2, 13.0, 0.12, 0.98),
+        (Lionfish, _) => style(0x8a2a1e, 0xe9dccb, 16.0, 0.4, 0.95),
+        (Octopus, _) => solid(0xb9a89c, 0xb9a89c),
     }
 }
 
@@ -694,6 +781,12 @@ fn fin_skin(sp: &Species, tile: u32, a: f32, b: f32, seed: u32) -> Skin {
             let lead = smoothstep(0.34, 0.0, a) * 0.5 + smoothstep(0.3, 0.0, b) * 0.45;
             s.tint(hex(0x2a2e34), smoothstep(0.42, 0.62, m * 0.7 + lead) * 0.9);
             s.height = (m - 0.5) * 0.3;
+        }
+        (SpeciesId::Lionfish, TILE_PECTORAL) | (SpeciesId::Lionfish, TILE_DORSAL) | (SpeciesId::Lionfish, TILE_CAUDAL) | (SpeciesId::Lionfish, TILE_ANAL) => {
+            // Bands across the rays: maroon and cream, the lionfish's warning pattern.
+            let band = 0.5 + 0.5 * (b * 22.0 + (n - 0.5) * 2.0).sin();
+            s.tint(hex(0xf2e6d8), smoothstep(0.45, 0.6, band) * 0.85);
+            s.tint(hex(0x6e1d14), smoothstep(0.55, 0.4, band) * 0.5);
         }
         (SpeciesId::Clown, TILE_DORSAL) => {
             // Gövdedeki beyaz bantlar sırt yüzgecine de çıkar.

@@ -8,7 +8,7 @@ use crate::gfx::fishdraw::FishInstance;
 use crate::gfx::renderer::BubbleInstance;
 use crate::scene::env::{floor_height, Obstacle};
 use crate::scene::{Camera, CAM_Z, SURFACE_Y};
-use crate::sys::{Category, ProcEntry, Snapshot};
+use crate::sys::{Category, FleetStyle, ProcEntry, Snapshot};
 use crate::util::*;
 use glam::{Vec2, Vec3};
 use std::collections::HashMap;
@@ -52,6 +52,8 @@ pub struct Fish {
     /// böylece balıklar ortada toplanmaz, akvaryumun her yanına yayılır.
     home: [f32; 3],
     tint: [f32; 3],
+    /// Fleet fork: lionfish recolour pattern (0 = none), sent to the shader in tint.w.
+    pattern: u8,
     bubble_timer: f32,
     exhaust_timer: f32,
     burst: f32,
@@ -60,6 +62,19 @@ pub struct Fish {
     flee_from: Vec3,
     pending_flags: Vec<u16>,
     pub school: bool,
+    /// Fleet fork: fractional bubbles owed from the traffic rate.
+    bubble_acc: f32,
+    /// Fleet fork: slow moving average of this fish's traffic (bytes/s), its "normal".
+    pub net_base: f32,
+    /// Fleet fork: traffic is far above normal; bubbles turn red. Counts down (s).
+    pub alarm: f32,
+}
+
+impl Fish {
+    /// Fleet fork: a fleet machine the endpoint reports offline.
+    pub fn dead(&self) -> bool {
+        self.info.fleet.as_ref().map(|f| !f.online).unwrap_or(false)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,6 +94,8 @@ pub struct Bubble {
     pub phase: f32,
     pub kind: BubbleKind,
     pub pop: f32,
+    /// Fleet fork: released during unusual traffic; drawn red.
+    pub hot: bool,
 }
 
 /// Bayrak hücresini ülke kodundan bulan işlev (atlas arayüz katmanında tutulur).
@@ -92,8 +109,14 @@ pub struct World {
     pub hovered: Option<u32>,
     /// Vurgulanan ülke: bu ülkeye bağlantısı olan bütün balıklar parlar (paneldeki bayrak).
     pub highlight: Option<u16>,
+    /// Fleet fork: the cursor is over the clay pot (0-1 fade of the legend card).
+    pub pot_hover: f32,
+    pub pot_hovered: bool,
     /// Son görüntülerde tür değiştiren programlar: (anahtar, yeni tür). Arayüz okuyup boşaltır.
     pub evolved: Vec<(String, SpeciesId)>,
+    /// Fleet fork: fish whose traffic just turned unusual: (key, bytes/s). The interface reads and
+    /// empties it.
+    pub alarms: Vec<(String, f32)>,
     species: Vec<Species>,
     rng: Rng,
     obstacles: Vec<Obstacle>,
@@ -137,6 +160,8 @@ pub fn species_for(cat: Category, key: &str, mem_mb: f32) -> SpeciesId {
         Category::Core => SpeciesId::Grouper,
         Category::Graphics => SpeciesId::Manta,
         Category::Other => OTHERS[(h % 7) as usize], // tanınmayan program hep aynı türü alır
+        // Fleet fork: normally decided by the style (species_of); this is the fallback.
+        Category::Fleet => SpeciesId::Chromis,
     }
 }
 
@@ -151,6 +176,76 @@ pub fn species_now(current: SpeciesId, cat: Category, key: &str, mem_mb: f32) ->
     } else {
         species_for(cat, key, mem_mb)
     }
+}
+
+/// Fleet fork: the species for an entry, honouring the fleet style for worker laptops.
+pub fn species_of(e: &ProcEntry) -> SpeciesId {
+    match e.fleet.as_ref().map(|f| f.style) {
+        Some(FleetStyle::Color) | Some(FleetStyle::Mixed) => SpeciesId::Chromis,
+        Some(FleetStyle::Unique) => SpeciesId::Lionfish,
+        Some(FleetStyle::Octopus) => SpeciesId::Octopus,
+        None => species_for(e.category, &e.name, e.mem_mb),
+    }
+}
+
+/// Fleet fork: memory that sets a fish's size. A worker laptop uses gigabytes, so its memory is
+/// scaled down 80x: 4 GB in use sizes it like a 50 MB program (the species' base length) and
+/// 16 GB about 1.5x that.
+fn size_mb(e: &ProcEntry) -> f32 {
+    if e.fleet.is_some() {
+        e.mem_mb / 80.0
+    } else {
+        e.mem_mb
+    }
+}
+
+/// Fleet fork: the texture multiplier for a fleet fish (machine colour, strong on the neutral
+/// species, light on the lionfish whose bands are its identity) or `None` for a program.
+fn fleet_tint(e: &ProcEntry, sid: SpeciesId) -> Option<[f32; 3]> {
+    let f = e.fleet.as_ref()?;
+    let k = match sid {
+        SpeciesId::Chromis => 1.0,
+        SpeciesId::Octopus => 0.95,
+        // Patterned lionfish: the shader takes the colour as is (see fleet_pattern in fish.wgsl).
+        SpeciesId::Lionfish if f.pattern > 0 => 1.0,
+        _ => 0.3,
+    };
+    Some([lerp(1.0, f.color[0], k), lerp(1.0, f.color[1], k), lerp(1.0, f.color[2], k)])
+}
+
+/// Fleet fork: the machine's lionfish pattern, only while it is drawn as a lionfish.
+fn fleet_pattern(e: &ProcEntry, sid: SpeciesId) -> u8 {
+    match (e.fleet.as_ref(), sid) {
+        (Some(f), SpeciesId::Lionfish) => f.pattern,
+        _ => 0,
+    }
+}
+
+/// Fleet fork: bubbles per second for a traffic rate. Square root, so it keeps rising through the
+/// megabytes: 2 KB/s ~ one bubble every 5 s, 50 KB/s one a second, 1 MB/s ~4.5/s, 3 MB/s+ 8/s.
+pub fn bubbles_per_s(bps: f32) -> f32 {
+    (bps.max(0.0) / 50_000.0).sqrt().clamp(0.0, 8.0)
+}
+
+/// Fleet fork: unusual traffic = at least 1 MB/s and 8x the fish's own normal.
+pub const ALARM_MIN_BPS: f32 = 1_000_000.0;
+pub const ALARM_FACTOR: f32 = 8.0;
+
+/// Fleet fork: a country for the next bubble, weighted by the program's connections per country;
+/// 0 (a plain bubble) when it has none.
+fn pick_country(info: &ProcEntry, seed: u32, t: f32) -> u16 {
+    let total: u32 = info.countries.iter().map(|c| c.1).sum();
+    if total == 0 {
+        return 0;
+    }
+    let mut pick = (hash_u32(seed ^ (t * 1000.0) as u32) % total) as i64;
+    for (c, k) in &info.countries {
+        pick -= *k as i64;
+        if pick < 0 {
+            return *c;
+        }
+    }
+    info.countries[0].0
 }
 
 /// Bu kadar bellek kullanan program, türünün temel boyundadır. Bellek, Görev Yöneticisi'nin
@@ -192,8 +287,11 @@ impl World {
             time: 0.0,
             snapshot: Snapshot::default(),
             hovered: None,
+            pot_hover: 0.0,
+            pot_hovered: false,
             highlight: None,
             evolved: Vec::new(),
+            alarms: Vec::new(),
             species: ALL_SPECIES.iter().map(|id| species(*id)).collect(),
             rng: Rng::new(seed),
             obstacles,
@@ -262,10 +360,10 @@ impl World {
 
     fn spawn(&mut self, info: ProcEntry, entering: bool) {
         // Sürüye katılan her program sardalyadır; ötekiler ailesine göre tür alır.
-        let sid = if info.school { SpeciesId::Sardine } else { species_for(info.category, &info.name, info.mem_mb) };
+        let sid = if info.school { SpeciesId::Sardine } else { species_of(&info) };
         let si = sid.index();
         let seed = (hash_str(&info.key) & 0xffff_ffff) as u32;
-        let tlen = target_len(&self.species[si], info.mem_mb);
+        let tlen = target_len(&self.species[si], size_mb(&info));
         let home = [hash2(seed as i32, 1, 11) * 2.0 - 1.0, hash2(seed as i32, 2, 11), hash2(seed as i32, 3, 11)];
         let goal = if info.school { self.school_goal + self.rng.in_sphere() * 2.5 } else { self.pick_goal(si, tlen, None, Some(home)) };
         let (pos, fwd, state) = if entering {
@@ -279,7 +377,11 @@ impl World {
             (goal, Vec3::new(a.cos(), 0.0, a.sin() * 0.4).normalize(), State::Roaming)
         };
         let mut r = Rng::new(seed as u64);
-        let tint = [1.0 + r.sym() * 0.07, 1.0 + r.sym() * 0.06, 1.0 + r.sym() * 0.07];
+        let tint = fleet_tint(&info, sid).unwrap_or([1.0 + r.sym() * 0.07, 1.0 + r.sym() * 0.06, 1.0 + r.sym() * 0.07]);
+        // Start the traffic baseline low, so a program that is already streaming when it
+        // appears still gets flagged.
+        let net_base = info.net_bps.unwrap_or(0.0).min(50_000.0);
+        let pattern = fleet_pattern(&info, sid);
         let id = self.next_id;
         self.next_id += 1;
         self.by_key.insert(info.key.clone(), id);
@@ -311,6 +413,7 @@ impl World {
             goal_age: 0.0,
             home,
             tint,
+            pattern,
             bubble_timer: r.range(1.0, 7.0),
             exhaust_timer: r.range(0.0, 2.0),
             burst: 0.0,
@@ -318,6 +421,9 @@ impl World {
             flee_from: Vec3::ZERO,
             pending_flags: Vec::new(),
             school,
+            bubble_acc: 0.0,
+            net_base,
+            alarm: 0.0,
         });
     }
 
@@ -345,7 +451,13 @@ impl World {
                     if let Some(f) = self.fish.iter_mut().find(|f| f.id == id) {
                         // Tür yalnızca doğarken seçilseydi, küçükken açılıp sonradan büyüyen program
                         // hiç balina olamazdı. Sürü üyeleri sardalya kalır.
-                        let now = if f.school { f.species } else { species_now(f.species, e.category, &e.name, e.mem_mb) };
+                        let now = if f.school {
+                            f.species
+                        } else if e.fleet.is_some() {
+                            species_of(e)
+                        } else {
+                            species_now(f.species, e.category, &e.name, e.mem_mb)
+                        };
                         if now != f.species {
                             f.species = now;
                             let beh = &self.species[now.index()].beh;
@@ -356,10 +468,16 @@ impl World {
                             f.goal_timer = 0.0;
                             f.glow = 3.5;
                             changed.push((f.pos, f.len));
-                            self.evolved.push((e.key.clone(), now));
+                            if e.fleet.is_none() {
+                                self.evolved.push((e.key.clone(), now));
+                            }
+                        }
+                        if let Some(t) = fleet_tint(e, f.species) {
+                            f.tint = t;
+                            f.pattern = fleet_pattern(e, f.species);
                         }
                         let sp = &self.species[f.species.index()];
-                        f.target_len = target_len(sp, e.mem_mb);
+                        f.target_len = target_len(sp, size_mb(e));
                         f.activity = lerp(f.activity, activity_for(e.cpu), 0.6);
                         for c in &e.fresh {
                             if f.pending_flags.len() < 4 {
@@ -397,6 +515,7 @@ impl World {
                 phase: self.rng.range(0.0, TAU),
                 kind: BubbleKind::Food,
                 pop: 0.0,
+                hot: false,
             });
         }
     }
@@ -422,10 +541,11 @@ impl World {
             return;
         }
         let phase = self.rng.range(0.0, TAU);
-        self.bubbles.push(Bubble { pos, vel: Vec3::new(0.0, 0.6 + r * 6.0, 0.0), r, cell: -1, age: 0.0, life: 60.0, phase, kind: BubbleKind::Plain, pop: 0.0 });
+        self.bubbles.push(Bubble { pos, vel: Vec3::new(0.0, 0.6 + r * 6.0, 0.0), r, cell: -1, age: 0.0, life: 60.0, phase, kind: BubbleKind::Plain, pop: 0.0, hot: false });
     }
 
     pub fn update(&mut self, dt: f32, flag_cell: FlagLookup) {
+        self.pot_hover = lerp(self.pot_hover, if self.pot_hovered { 1.0 } else { 0.0 }, damp(9.0, dt));
         let dt = dt.clamp(0.0, 0.1);
         if dt <= 0.0 {
             return;
@@ -460,6 +580,10 @@ impl World {
             let mut dir = Vec3::new(to_goal.x, to_goal.y, to_goal.z * 0.6).normalize_or_zero();
             let mut speed_k = 1.0;
 
+            if f.dead() {
+                steer.push((f.fwd, 0.0, 0.0));
+                continue;
+            }
             if f.state == State::Leaving {
                 let side = if f.pos.x >= 0.0 { 1.0 } else { -1.0 };
                 steer.push((Vec3::new(side, 0.05, -0.1).normalize(), beh.speed_max * f.len * 1.5, 1.5));
@@ -602,12 +726,46 @@ impl World {
         // --- Hareket ve canlandırma -------------------------------------------------
         let anemone = self.anemone;
         let mut new_goals: Vec<usize> = Vec::new();
-        let mut emit: Vec<(Vec3, u16, f32)> = Vec::new();
+        let mut emit: Vec<(Vec3, u16, f32, bool)> = Vec::new();
+        let mut new_alarms: Vec<(String, f32)> = Vec::new();
         let mut exhaust: Vec<(Vec3, f32)> = Vec::new();
         for (i, f) in self.fish.iter_mut().enumerate() {
             let sp = &self.species[f.species.index()];
             let beh = &sp.beh;
             let (want, want_speed, turn_boost) = steer[i];
+            if f.dead() {
+                // Fleet fork: an offline machine's fish dies but stays in the tank. A fish rolls
+                // belly-up and floats just under the surface; the octopus sinks limp to the sand.
+                // Both drift slowly and no longer breathe or release bubbles.
+                f.age += dt;
+                f.glow = (f.glow - dt).max(0.0);
+                f.burst = 0.0;
+                f.alarm = 0.0;
+                f.len = lerp(f.len, f.target_len, damp(0.6, dt));
+                f.speed = lerp(f.speed, 0.0, damp(1.5, dt));
+                f.yaw_rate = 0.0;
+                f.pitch_rate = 0.0;
+                f.effort = lerp(f.effort, 0.0, damp(1.5, dt));
+                f.bend = lerp(f.bend, 0.0, damp(1.5, dt));
+                let flat = Vec3::new(f.fwd.x, 0.0, f.fwd.z).normalize_or(Vec3::X);
+                f.fwd = f.fwd.lerp(flat, damp(1.0, dt)).normalize_or(Vec3::X);
+                let octopus = f.species == SpeciesId::Octopus;
+                // Float just under the surface, but never above the top of the picture (the camera
+                // does not see all the way up to the surface).
+                let (vhw, vhh) = self.view.half_extent(f.pos.z);
+                let _ = vhw;
+                let yc = lerp(self.view.pos.y, self.view.target.y, (CAM_Z - f.pos.z) / CAM_Z);
+                let top = (SURFACE_Y - 0.3 - f.len * 0.12).min(yc + vhh * 0.82 - f.len * 0.2);
+                let rest_y = if octopus { floor_height(f.pos.x, f.pos.z) + 0.12 + f.len * 0.08 } else { top };
+                f.pos.y = lerp(f.pos.y, rest_y, damp(if octopus { 0.5 } else { 0.25 }, dt));
+                f.roll = lerp(f.roll, if octopus { 0.0 } else { PI }, damp(0.6, dt));
+                let (hw, _) = self.view.half_extent(f.pos.z);
+                let lim = (hw * 0.9 - f.len * 0.5).max(1.0);
+                f.pos.x = (f.pos.x + 0.05 * (t * 0.03 + (f.seed & 255) as f32).sin() * dt).clamp(-lim, lim);
+                let lit = Some(f.id) == self.hovered || f.glow > 0.0;
+                f.hover = lerp(f.hover, if lit { 1.0 } else { 0.0 }, damp(9.0, dt));
+                continue;
+            }
             f.age += dt;
             f.burst = (f.burst - dt).max(0.0);
             f.glow = (f.glow - dt).max(0.0);
@@ -706,9 +864,39 @@ impl World {
             // Bağlantı baloncukları: ağızdan çıkar.
             let mouth = f.pos + f.fwd * f.len * 0.48;
             if f.state != State::Leaving {
+                // Fleet fork: traffic against this fish's own normal. The normal follows drops
+                // within a minute and rises over ~5 minutes (~10 while alarming), so a sudden
+                // stream stands out and a long legitimate download eventually stops alarming.
+                if let Some(bps) = f.info.net_bps {
+                    let unusual = bps >= ALARM_MIN_BPS && bps >= f.net_base.max(1.0) * ALARM_FACTOR;
+                    if unusual {
+                        if f.alarm <= 0.0 {
+                            new_alarms.push((f.info.key.clone(), bps));
+                        }
+                        f.alarm = 6.0;
+                    } else {
+                        f.alarm = (f.alarm - dt).max(0.0);
+                    }
+                    let rate = if bps < f.net_base { 1.0 / 60.0 } else if f.alarm > 0.0 { 1.0 / 600.0 } else { 1.0 / 300.0 };
+                    f.net_base = lerp(f.net_base, bps, damp(rate, dt));
+                } else {
+                    f.alarm = (f.alarm - dt).max(0.0);
+                }
+                let hot = f.alarm > 0.0;
                 if let Some(c) = f.pending_flags.pop() {
-                    emit.push((mouth, c, f.len));
+                    emit.push((mouth, c, f.len, hot));
                     f.bubble_timer = f.bubble_timer.max(1.5);
+                } else if let Some(bps) = f.info.net_bps {
+                    // Fleet fork: bubble count follows traffic volume, not connection count.
+                    f.bubble_acc = (f.bubble_acc + bubbles_per_s(bps) * dt).min(3.0);
+                    let mut k = 0;
+                    while f.bubble_acc >= 1.0 && k < 3 {
+                        f.bubble_acc -= 1.0;
+                        let code = pick_country(&f.info, f.seed.wrapping_add(k), t);
+                        let jitter = Vec3::new(0.0, (k as f32 - 1.0) * 0.06 * f.len, 0.0);
+                        emit.push((mouth + jitter, code, f.len, hot));
+                        k += 1;
+                    }
                 } else if !f.info.countries.is_empty() {
                     f.bubble_timer -= dt;
                     if f.bubble_timer <= 0.0 {
@@ -723,7 +911,7 @@ impl World {
                                 break;
                             }
                         }
-                        emit.push((mouth, code, f.len));
+                        emit.push((mouth, code, f.len, hot));
                         f.bubble_timer = (9.0 / (total as f32).sqrt().max(1.0)).clamp(2.2, 9.0) * (0.7 + 0.6 * hash2(f.id as i32, (t * 10.0) as i32, 5));
                     }
                 }
@@ -770,14 +958,15 @@ impl World {
             f.goal_timer = wait;
             f.goal_age = 0.0;
         }
-        for (pos, code, len) in emit {
+        self.alarms.extend(new_alarms);
+        for (pos, code, len, hot) in emit {
             if self.bubbles.len() >= MAX_BUBBLES {
                 break;
             }
-            let cell = flag_cell(code);
+            let cell = if code == 0 { -1 } else { flag_cell(code) };
             let r = (0.17 + len * 0.035).min(0.36) * self.rng.range(0.9, 1.1);
             let phase = self.rng.range(0.0, TAU);
-            self.bubbles.push(Bubble { pos, vel: Vec3::new(0.0, 0.5, 0.0), r, cell, age: 0.0, life: 60.0, phase, kind: BubbleKind::Flag, pop: 0.0 });
+            self.bubbles.push(Bubble { pos, vel: Vec3::new(0.0, 0.5, 0.0), r, cell, age: 0.0, life: 60.0, phase, kind: BubbleKind::Flag, pop: 0.0, hot });
         }
         for (pos, r) in exhaust {
             self.plain_bubble(pos, r);
@@ -888,7 +1077,11 @@ impl World {
             let sp = &self.species[f.species.index()];
             // Balina ve vatoz dönerken gövdelerini daha az büker.
             let bend = if sp.swim.mode == SwimMode::Lateral { f.bend } else { f.bend * 0.5 };
-            lists[f.species.index()].push(FishInstance::new(f.pos, f.fwd, up, f.len, [f.phase, f.effort, bend, f.pect], [f.tint[0], f.tint[1], f.tint[2], f.hover]));
+            // Fleet fork: a dead machine's fish loses its colour.
+            let tint = if f.dead() { [0.5, 0.53, 0.5] } else { f.tint };
+            // tint.w = hover glow (0-1) + 2 x pattern; the shader splits them apart again.
+            let pattern = if f.dead() { 0.0 } else { f.pattern as f32 };
+            lists[f.species.index()].push(FishInstance::new(f.pos, f.fwd, up, f.len, [f.phase, f.effort, bend, f.pect], [tint[0], tint[1], tint[2], f.hover.clamp(0.0, 1.0) + 2.0 * pattern]));
         }
         lists
     }
@@ -899,7 +1092,7 @@ impl World {
             .map(|b| {
                 let fade_in = smoothstep(0.0, 0.25, b.age);
                 let (r, alpha) = if b.pop > 0.0 { (b.r * (1.0 + 0.5 * b.pop), (1.0 - b.pop).max(0.0)) } else { (b.r * (0.5 + 0.5 * fade_in), 1.0) };
-                BubbleInstance { pos_r: [b.pos.x, b.pos.y, b.pos.z, r], par: [b.cell as f32, alpha, b.phase, if b.kind == BubbleKind::Food { 1.0 } else { 0.0 }] }
+                BubbleInstance { pos_r: [b.pos.x, b.pos.y, b.pos.z, r], par: [b.cell as f32, alpha, b.phase, if b.kind == BubbleKind::Food { 1.0 } else if b.hot { 2.0 } else { 0.0 }] }
             })
             .collect()
     }
@@ -924,6 +1117,15 @@ impl World {
         best.map(|b| b.1)
     }
 
+    /// Fleet fork: is the screen point over the clay pot?
+    pub fn over_pot(&self, cam: &Camera, px: f32, py: f32, w: f32, h: f32) -> bool {
+        let (c, r) = crate::scene::env::pot_center();
+        let Some((q, depth)) = cam.project(c, w, h) else { return false };
+        let px_per_unit = h / (2.0 * depth * (cam.fov_y * 0.5).tan());
+        let d = Vec2::new((px - q.x) / (r * 1.25), (py - q.y) / (r * 0.8));
+        d.length() * 1.0 <= px_per_unit
+    }
+
     pub fn fish_by_id(&self, id: u32) -> Option<&Fish> {
         self.fish.iter().find(|f| f.id == id)
     }
@@ -939,7 +1141,7 @@ mod tests {
     use crate::sys::demo::Demo;
 
     fn entry(key: &str, cat: Category, mem_mb: f32, cpu: f32) -> ProcEntry {
-        ProcEntry { key: key.to_string(), name: format!("{key}.exe"), detail: String::new(), category: cat, school: false, mem_mb, cpu, procs: 1, pid: 1, conns: 0, countries: Vec::new(), fresh: Vec::new() }
+        ProcEntry { key: key.to_string(), name: format!("{key}.exe"), detail: String::new(), category: cat, school: false, mem_mb, cpu, procs: 1, pid: 1, conns: 0, countries: Vec::new(), fresh: Vec::new(), net_bps: None, fleet: None }
     }
 
     fn snapshot(entries: Vec<ProcEntry>) -> Snapshot {
@@ -1156,6 +1358,88 @@ mod tests {
         assert!(len <= bonito.base_len * bonito.max_scale + 1e-3, "palamut balina boyunda kaldı: {len}");
         assert_eq!(world.evolved, vec![("derleyici".to_string(), SpeciesId::Bonito)]);
         assert_eq!(fish(&world, "tarayici").0, SpeciesId::Whale);
+    }
+
+    // --- Fleet fork -------------------------------------------------------------------
+
+    fn machine(id: &str, online: bool, style: FleetStyle, bps: Option<f32>) -> ProcEntry {
+        let mut e = entry(&format!("fleet:{id}"), Category::Fleet, 8000.0, if online { 20.0 } else { 0.0 });
+        e.net_bps = bps;
+        e.fleet = Some(Box::new(crate::sys::FleetInfo {
+            id: id.into(),
+            online,
+            last_seen: None,
+            offline_since: if online { None } else { Some("08:15".into()) },
+            cpu_temp_c: Some(50.0),
+            cpu_w: Some(10.0),
+            gpu_pct: None,
+            mem_total_gb: Some(32.0),
+            rx_bps: bps,
+            tx_bps: Some(0.0),
+            color: [1.0, 0.3, 0.3],
+            pattern: 1,
+            style,
+        }));
+        e
+    }
+
+    #[test]
+    fn fleet_styles_pick_their_species_and_machines_are_sized_by_gigabytes() {
+        assert_eq!(species_of(&machine("a", true, FleetStyle::Color, None)), SpeciesId::Chromis);
+        assert_eq!(species_of(&machine("a", true, FleetStyle::Unique, None)), SpeciesId::Lionfish);
+        assert_eq!(species_of(&machine("a", true, FleetStyle::Octopus, None)), SpeciesId::Octopus);
+        let sp = species(SpeciesId::Chromis);
+        let mut small = machine("a", true, FleetStyle::Color, None);
+        small.mem_mb = 3000.0;
+        let mut big = machine("b", true, FleetStyle::Color, None);
+        big.mem_mb = 20000.0;
+        let (ls, lb) = (target_len(&sp, size_mb(&small)), target_len(&sp, size_mb(&big)));
+        assert!(lb > ls * 1.3, "3 GB and 20 GB machines should differ visibly: {ls} vs {lb}");
+        // A 2 GB+ machine is not a "program" and must never become a whale.
+        assert_ne!(species_of(&big), SpeciesId::Whale);
+    }
+
+    #[test]
+    fn an_offline_machine_dies_but_stays_and_goes_quiet() {
+        let mut world = World::new(7, 16.0 / 9.0, Vec::new(), Vec3::new(4.4, -4.0, -3.4));
+        world.apply_snapshot(snapshot(vec![machine("fish", false, FleetStyle::Color, None), machine("octo", false, FleetStyle::Octopus, None)]));
+        run(&mut world, 40.0);
+        assert_eq!(world.fish.len(), 2, "dead machines must stay in the tank");
+        let fish = world.fish.iter().find(|f| f.species == SpeciesId::Chromis).unwrap();
+        let octo = world.fish.iter().find(|f| f.species == SpeciesId::Octopus).unwrap();
+        assert!(fish.dead() && octo.dead());
+        assert!((fish.roll - PI).abs() < 0.3, "fish should be belly-up, roll {}", fish.roll);
+        let (yc, _, hh) = world.frustum(fish.pos.z);
+        assert!(fish.pos.y > yc + hh * 0.5 && fish.pos.y < yc + hh * 0.9, "dead fish floats near the top of the picture, still in view: y {} (view {}..{})", fish.pos.y, yc - hh, yc + hh);
+        assert!(octo.pos.y < floor_height(octo.pos.x, octo.pos.z) + 1.0, "dead octopus rests on the sand: y {}", octo.pos.y);
+        assert!(fish.speed < 0.05 && octo.speed < 0.05);
+        assert!(world.bubbles.iter().all(|b| b.kind != BubbleKind::Flag), "the dead release no bubbles");
+        // Back online: it swims again.
+        world.apply_snapshot(snapshot(vec![machine("fish", true, FleetStyle::Color, Some(5000.0)), machine("octo", true, FleetStyle::Octopus, Some(5000.0))]));
+        run(&mut world, 10.0);
+        assert!(world.fish.iter().all(|f| !f.dead() && f.speed > 0.05));
+    }
+
+    #[test]
+    fn bubbles_follow_traffic_and_a_sudden_stream_raises_the_alarm() {
+        assert!(bubbles_per_s(2_000.0) < 0.3 && bubbles_per_s(1_000_000.0) > 4.0);
+        let mut world = World::new(8, 16.0 / 9.0, Vec::new(), Vec3::new(4.4, -4.0, -3.4));
+        let quiet = machine("m", true, FleetStyle::Color, Some(3_000.0));
+        world.apply_snapshot(snapshot(vec![quiet.clone()]));
+        run(&mut world, 60.0);
+        let calm = world.bubbles.iter().filter(|b| b.kind == BubbleKind::Flag).count();
+        assert!(world.alarms.is_empty() && world.fish[0].alarm == 0.0);
+        let stream = machine("m", true, FleetStyle::Color, Some(20_000_000.0));
+        world.apply_snapshot(snapshot(vec![stream]));
+        run(&mut world, 5.0);
+        assert_eq!(world.alarms.len(), 1, "one notice per episode");
+        assert!(world.fish[0].alarm > 0.0);
+        let hot = world.bubbles.iter().filter(|b| b.hot).count();
+        assert!(hot > calm.max(5), "streaming should look busy: {hot} red vs {calm} calm bubbles");
+        // Traffic back to normal: the alarm clears.
+        world.apply_snapshot(snapshot(vec![quiet]));
+        run(&mut world, 10.0);
+        assert_eq!(world.fish[0].alarm, 0.0);
     }
 
     #[test]

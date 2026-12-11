@@ -125,7 +125,7 @@ fn deform(p0: vec3<f32>, n0: vec3<f32>, part: f32, flex: f32, aux: vec3<f32>, sw
         let y = p.y;
         p = vec3<f32>(p.x - y * m * inv, off + y * inv, p.z + zoff);
         n = vec3<f32>((n.x - n.y * m) * inv, (n.x * m + n.y) * inv, n.z);
-    } else {
+    } else if (mode < 2.5) {
         // Vatoz: kanat çırpma dalgası kökten uca ilerler.
         let half = S.env.w;
         let span = abs(p.z) / half;
@@ -137,6 +137,32 @@ fn deform(p0: vec3<f32>, n0: vec3<f32>, part: f32, flex: f32, aux: vec3<f32>, sw
         let dz = amp * (dw * sin(ph) - w * cos(ph) * S.swim.y / half) * sign(p.z);
         p = vec3<f32>(p.x, p.y + off, p.z * (1.0 - 0.1 * w * (0.5 + 0.5 * sin(ph))));
         n = normalize(n - vec3<f32>(0.0, 0.0, dz) * n.y);
+    } else {
+        // Fleet fork: octopus. flex > 0 marks an arm (flex = 0 root .. 1 tip, aux.y = the arm's
+        // angle around the swim axis, aux.z = its index). Each arm waves on its own phase, sweeping
+        // more toward the tip; on each jet stroke the arms close in toward the axis.
+        let amp = S.swim.z * (0.55 + 0.75 * effort);
+        let stroke = 0.5 + 0.5 * sin(phase);
+        if (flex > 0.0) {
+            let t = flex;
+            let ang = aux.y;
+            let k = aux.z;
+            let rd = vec3<f32>(0.0, cos(ang), sin(ang));
+            let td = vec3<f32>(0.0, -sin(ang), cos(ang));
+            let w = t * t;
+            let ph = phase * 0.55 - t * 5.5 + k * 0.85;
+            let radial = amp * w * sin(ph) - 0.06 * t * stroke * (0.3 + effort);
+            let side = amp * 0.7 * w * cos(ph * 0.8 + k * 1.3);
+            p = p + rd * radial + td * side;
+            // Turning bends the trailing arms sideways, as for a fish's tail.
+            let s2 = max(0.5 - p.x - S.env.w, 0.0);
+            p.z = p.z + 0.5 * bend * s2 * s2;
+            n = normalize(n + rd * (amp * w * 2.0 * cos(ph)));
+        } else {
+            // Mantle breathing: the bulb swells and contracts with the stroke.
+            let r = 1.0 + 0.07 * (stroke - 0.5) * (0.4 + effort) * smoothstep(-0.05, 0.3, p.x);
+            p = vec3<f32>(p.x, p.y * r, p.z * r);
+        }
     }
     return Deformed(p, n);
 }
@@ -181,6 +207,27 @@ fn perturb(n: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f32>, duv2: 
     return normalize(t * (inv * tn.x) + b * (inv * tn.y) + n * tn.z);
 }
 
+// Fleet fork: recolours the lionfish's maroon/cream banding in a machine's colour. `band` is 1 on
+// the dark stripes and 0 on the cream between them, read from the texture's own brightness.
+fn fleet_pattern(tex: vec3<f32>, c: vec3<f32>, pattern: f32, is_fin: bool) -> vec3<f32> {
+    let lum = dot(tex, vec3<f32>(0.299, 0.587, 0.114));
+    let band = 1.0 - smoothstep(0.18, 0.5, lum);
+    let cream = vec3<f32>(0.86, 0.82, 0.76);
+    let ink = vec3<f32>(0.05, 0.04, 0.04);
+    if (pattern < 1.5) {
+        return mix(cream, c, band);                       // 1: coloured bands on cream
+    } else if (pattern < 2.5) {
+        return mix(c * 0.9 + 0.08, ink, band);            // 2: dark bands, colour between
+    } else if (pattern < 3.5) {
+        if (is_fin) { return c * (0.75 + 0.25 * lum); }   // 3: coloured bands, solid coloured fins
+        return mix(cream, c, band);
+    } else if (pattern < 4.5) {
+        return mix(c * 0.85 + 0.12, c * 0.3, band);       // 4: two-tone in its own colour
+    }
+    if (is_fin) { return mix(c, c * 0.35, band); }        // 5: classic dark bands, coloured fins
+    return mix(cream, ink * 4.0, band);
+}
+
 @fragment
 fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     let tex = textureSample(albedo_tex, samp_fish, in.uv);
@@ -202,8 +249,18 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         n = -n;
     }
 
+    // Fleet fork: tint.w carries hover glow (0-1) plus 2 x a lionfish pattern number.
+    let pattern = floor(in.tint.w * 0.5);
+    let glow = in.tint.w - 2.0 * pattern;
+
     // İnce doku: deri hiçbir yerde tam düzgün değildir.
     var albedo = tex.rgb * in.tint.rgb * (0.93 + 0.14 * micro.r);
+    if (pattern > 0.5 && !is_eye) {
+        let fc = fleet_pattern(tex.rgb, min(in.tint.rgb, vec3<f32>(1.0)), pattern, is_fin);
+        // Extra saturation: the blue-green water and fog pull everything toward cyan.
+        let g = dot(fc, vec3<f32>(0.333));
+        albedo = max(mix(vec3<f32>(g), fc, 1.35), vec3<f32>(0.0)) * (0.93 + 0.14 * micro.r);
+    }
     var cover = 1.0;
     var see = 0.0;
     var silver = det.b * S.mat.x;
@@ -232,6 +289,11 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         // Zar gerçekten saydamdır; delik delik çizmek yerine arkadaki suyun rengi karıştırılır.
         cover = smoothstep(0.08, 0.3, tex.a);
         see = (1.0 - tex.a) * select(0.3, 0.92, is_median);
+        // Fleet fork: a machine's fins carry its colour, so keep the water from washing through.
+        if (pattern > 0.5) {
+            see = see * 0.25;
+            cover = max(cover, smoothstep(0.02, 0.15, tex.a));
+        }
     }
 
     let sun = sun_light(in.wpos);
@@ -268,7 +330,7 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     var col = diffuse * (1.0 - silver * 0.55) + spec + refl;
 
     // Fareyle üzerine gelinen balığın çevresi ışıldar.
-    col = col + (vec3<f32>(0.45, 0.85, 1.0) * pow(1.0 - ndv, 3.0) * 0.75 + vec3<f32>(0.018, 0.045, 0.06)) * in.tint.w;
+    col = col + (vec3<f32>(0.45, 0.85, 1.0) * pow(1.0 - ndv, 3.0) * 0.75 + vec3<f32>(0.018, 0.045, 0.06)) * glow;
 
     col = apply_fog(col, in.wpos);
     col = mix(col, water_radiance(-v), see);

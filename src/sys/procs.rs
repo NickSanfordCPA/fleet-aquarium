@@ -316,6 +316,9 @@ impl Sampler {
         // Bellek ölçüsü özel çalışma kümesidir. Bu listede olmayan süreç için (iki okuma arasında
         // açılmışsa) çalışma kümesinin tamamı alınır.
         let private = private_working_sets(&mut self.list_buf);
+        // Fleet fork: bytes/s per process from the nettap helper (None while it isn't running).
+        let tap = super::nettap::read();
+        let bps_of = |pids: &[u32]| -> Option<f32> { tap.as_ref().map(|m| pids.iter().filter_map(|p| m.get(p)).sum()) };
 
         // Bağlantılar: süreç başına ülke sayımı ve yeni açılanlar.
         let conns = self.connections();
@@ -379,6 +382,8 @@ impl Sampler {
                     conns,
                     countries,
                     fresh,
+                    net_bps: bps_of(&[pid]),
+                    fleet: None,
                 });
                 continue;
             }
@@ -401,7 +406,8 @@ impl Sampler {
             .map(|(key, g)| {
                 let (conns, countries, fresh) = net_of(&g.pids);
                 let detail = friendly(&key).map(|n| n.get(lang)).unwrap_or("").to_string();
-                ProcEntry { category: categorize(&key), key, name: g.name, detail, school: false, mem_mb: g.mem as f32 / 1048576.0, cpu: g.cpu, procs: g.procs, pid: g.top_pid, conns, countries, fresh }
+                let net_bps = bps_of(&g.pids);
+                ProcEntry { category: categorize(&key), key, name: g.name, detail, school: false, mem_mb: g.mem as f32 / 1048576.0, cpu: g.cpu, procs: g.procs, pid: g.top_pid, conns, countries, fresh, net_bps, fleet: None }
             })
             .collect();
         // İlk ölçümden sonra açılan programlar küçük de olsalar kendi balıklarını alır:

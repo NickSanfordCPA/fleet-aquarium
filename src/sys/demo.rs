@@ -253,6 +253,8 @@ impl Demo {
                 conns,
                 countries: it.countries.clone(),
                 fresh,
+                net_bps: None,
+                fleet: None,
             });
         }
         self.seq += 1;

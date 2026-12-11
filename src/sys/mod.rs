@@ -1,7 +1,9 @@
 //! Sistem verisi: çalışan programlar, ağ bağlantıları ve bunların anlık görüntüsü.
 
 pub mod demo;
+pub mod fleet;
 pub mod geo;
+pub mod nettap;
 #[cfg(windows)]
 pub mod net;
 pub mod procs;
@@ -29,6 +31,65 @@ pub enum Category {
     Core,
     Graphics,
     Other,
+    /// Fleet fork: a worker laptop, fed by the fleet dashboard's /api/live.
+    Fleet,
+}
+
+/// How fleet machines are drawn (fleet fork). `Mixed` assigns the three in turn so they can be
+/// compared side by side.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FleetStyle {
+    Color,
+    Unique,
+    Octopus,
+    Mixed,
+}
+
+impl FleetStyle {
+    pub fn parse(s: &str) -> Option<FleetStyle> {
+        match s.to_ascii_lowercase().as_str() {
+            "color" | "colour" | "colored" => Some(FleetStyle::Color),
+            "unique" | "lionfish" => Some(FleetStyle::Unique),
+            "octopus" => Some(FleetStyle::Octopus),
+            "mixed" | "all" => Some(FleetStyle::Mixed),
+            _ => None,
+        }
+    }
+
+    pub fn next(self) -> FleetStyle {
+        match self {
+            FleetStyle::Color => FleetStyle::Unique,
+            FleetStyle::Unique => FleetStyle::Octopus,
+            FleetStyle::Octopus => FleetStyle::Mixed,
+            FleetStyle::Mixed => FleetStyle::Color,
+        }
+    }
+
+}
+
+/// Fleet fork: what a worker laptop's fish knows beyond the process fields.
+#[derive(Clone, Debug)]
+pub struct FleetInfo {
+    #[allow(dead_code)] // kept for diagnostics and future per-machine actions
+    pub id: String,
+    pub online: bool,
+    /// The endpoint's last-seen time while offline (ISO text, shown as is).
+    #[allow(dead_code)]
+    pub last_seen: Option<String>,
+    /// Local time this client first saw the machine offline ("HH:MM").
+    pub offline_since: Option<String>,
+    pub cpu_temp_c: Option<f32>,
+    pub cpu_w: Option<f32>,
+    pub gpu_pct: Option<f32>,
+    pub mem_total_gb: Option<f32>,
+    pub rx_bps: Option<f32>,
+    pub tx_bps: Option<f32>,
+    /// Machine colour (linear-ish RGB multiplier for the fish texture).
+    pub color: [f32; 3],
+    /// Lionfish pattern, 1-5 (see fish.wgsl `fleet_pattern`); 0 = the species' own skin.
+    pub pattern: u8,
+    /// The look chosen for this machine (never `Mixed`).
+    pub style: FleetStyle,
 }
 
 #[derive(Clone, Debug)]
@@ -52,6 +113,11 @@ pub struct ProcEntry {
     pub countries: Vec<(u16, u32)>,
     /// Son örneklemeden beri açılan bağlantıların ülkeleri.
     pub fresh: Vec<u16>,
+    /// Fleet fork: network traffic, bytes/s sent + received. `None` when unknown (the nettap
+    /// helper isn't running); bubbles then fall back to the connection count.
+    pub net_bps: Option<f32>,
+    /// Fleet fork: set for worker-laptop fish.
+    pub fleet: Option<Box<FleetInfo>>,
 }
 
 impl ProcEntry {
@@ -169,6 +235,24 @@ pub fn icon_rgba(size: u32) -> Vec<u8> {
     out
 }
 
+/// Fleet fork: seconds since the last keyboard or mouse input in this session.
+#[cfg(windows)]
+pub fn idle_seconds() -> f32 {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    if unsafe { GetLastInputInfo(&mut info) } == 0 {
+        return 0.0;
+    }
+    // Both are 32-bit millisecond tick counts; wrapping_sub survives the 49.7-day rollover.
+    unsafe { GetTickCount() }.wrapping_sub(info.dwTime) as f32 / 1000.0
+}
+
+#[cfg(not(windows))]
+pub fn idle_seconds() -> f32 {
+    0.0
+}
+
 /// Bu sürecin bellek kullanımı: (çalışma kümesi, özel bellek), MB.
 #[cfg(windows)]
 pub fn process_memory_mb() -> (f32, f32) {
@@ -244,7 +328,7 @@ mod tests {
 
     #[test]
     fn titles_drop_the_exe_suffix_but_prefer_the_friendly_name() {
-        let mut e = ProcEntry { key: "x".into(), name: "postgres.EXE".into(), detail: String::new(), category: Category::Dev, school: false, mem_mb: 1.0, cpu: 0.0, procs: 1, pid: 1, conns: 0, countries: Vec::new(), fresh: Vec::new() };
+        let mut e = ProcEntry { key: "x".into(), name: "postgres.EXE".into(), detail: String::new(), category: Category::Dev, school: false, mem_mb: 1.0, cpu: 0.0, procs: 1, pid: 1, conns: 0, countries: Vec::new(), fresh: Vec::new(), net_bps: None, fleet: None };
         assert_eq!(e.title(), "postgres");
         e.name = "System".into();
         assert_eq!(e.title(), "System");

@@ -6,7 +6,7 @@
 struct BIn {
     @builtin(vertex_index) vi: u32,
     @location(0) pos_r: vec4<f32>,   // xyz = dünya konumu, w = yarıçap
-    @location(1) par: vec4<f32>,     // x = bayrak hücresi (-1 yok), y = saydamlık, z = faz, w = tür (0 baloncuk, 1 yem)
+    @location(1) par: vec4<f32>,     // x = bayrak hücresi (-1 yok), y = saydamlık, z = faz, w = tür (0 baloncuk, 1 yem, 2 fleet fork: unusual traffic, red)
 };
 
 struct BOut {
@@ -24,7 +24,7 @@ fn vs_bubble(in: BIn) -> BOut {
     let c = corners[in.vi];
     let t = G.cam_pos.w;
     // Yükselen baloncuk hafifçe yassılaşıp titrer.
-    let wob = 0.07 * sin(t * 7.0 + in.par.z) * (1.0 - in.par.w);
+    let wob = 0.07 * sin(t * 7.0 + in.par.z) * select(1.0, 0.0, in.par.w > 0.5 && in.par.w < 1.5);
     let sx = 1.0 + wob;
     let sy = 1.0 - wob;
     let wp = in.pos_r.xyz + (G.cam_right.xyz * c.x * sx + G.cam_up.xyz * c.y * sy) * in.pos_r.w;
@@ -52,7 +52,7 @@ fn fs_bubble(in: BOut) -> @location(0) vec4<f32> {
     let amb = ambient_light(n, in.wpos);
     let edge = 1.0 - smoothstep(0.93, 1.0, d);
 
-    if (in.par.w > 0.5) {
+    if (in.par.w > 0.5 && in.par.w < 1.5) {
         // Yem tanesi: mat, kahverengi bir küre.
         let base = vec3<f32>(0.52, 0.27, 0.09);
         let lit = base * (sun * saturate(dot(n, l) * 0.6 + 0.4) + amb * 1.5);
@@ -87,6 +87,13 @@ fn fs_bubble(in: BOut) -> @location(0) vec4<f32> {
         let flit = ft.rgb * (sun * 0.55 + amb * 2.2 + vec3<f32>(0.1)) * shade;
         col = mix(col, flit + sun * spec * 0.6, fa);
         a = max(a, fa);
+    }
+    if (in.par.w > 1.5) {
+        // Fleet fork: unusual traffic. A red glow inside the bubble, strong enough to read
+        // through fog and next to flags.
+        let glow = vec3<f32>(1.0, 0.16, 0.08);
+        col = mix(col, glow * (0.6 + sun * 0.4 + amb * 1.5), 0.55);
+        a = max(a, 0.55);
     }
     col = apply_fog(col, in.wpos);
     a = a * edge * in.par.y;

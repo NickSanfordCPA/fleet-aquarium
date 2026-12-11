@@ -162,6 +162,9 @@ pub fn generate(sp: &Species) -> FishMesh {
     if sp.id == SpeciesId::Manta {
         return manta(sp);
     }
+    if sp.id == SpeciesId::Octopus {
+        return octopus(sp);
+    }
     let mut b = Builder::default();
     body(sp, &mut b);
     for f in &sp.median {
@@ -480,6 +483,124 @@ fn manta(sp: &Species) -> FishMesh {
         let axis = Vec3::new(0.25, 0.1, side).normalize();
         let p = Vec3::new(0.36, 0.012, side * 0.175);
         eye_sphere(&mut out, p - axis * (sp.eye.r * 0.4), axis, sp.eye.r, 82.0, 0.92);
+    }
+    finish(out, [0.0, 0.0, 0.0, 0.0])
+}
+
+// --- Fleet fork: octopus -------------------------------------------------------------
+
+/// Number of octopus arms.
+pub const OCTOPUS_ARMS: u32 = 8;
+
+/// Octopus: a mantle revolved around the swim axis (front at +0.5, so it leads when jetting) and
+/// eight tapering arms trailing back to -0.5. Arm vertices carry `flex` = position along the arm
+/// (0 root .. 1 tip, never exactly 0) and `aux` = [t, arm angle, arm index]; the shader's octopus
+/// mode waves each arm from those. Mantle vertices have flex = 0 and only "breathe".
+fn octopus(sp: &Species) -> FishMesh {
+    use crate::util::Curve;
+    let mut out = Builder::default();
+    // Mantle + head profile: radius along u (0 front tip .. 1 neck).
+    let radius = Curve::new(&[(0.0, 0.0), (0.04, 0.065), (0.15, 0.12), (0.35, 0.155), (0.55, 0.15), (0.72, 0.115), (0.82, 0.088), (0.9, 0.094), (1.0, 0.086)]);
+    let (ns, nr) = (28u32, 20u32);
+    let base = out.verts.len() as u32;
+    for i in 0..=ns {
+        let u = i as f32 / ns as f32;
+        let x = 0.5 - 0.58 * u;
+        let lift = 0.04 * (1.0 - u) * (1.0 - u);
+        let r = radius.eval(u).max(0.0);
+        for j in 0..nr {
+            let th = TAU * j as f32 / nr as f32;
+            let d = Vec3::new(0.0, th.cos() * 1.08, th.sin() * 0.95);
+            let p = Vec3::new(x, lift, 0.0) + d * r;
+            let v = if j <= nr / 2 { 2.0 * j as f32 / nr as f32 } else { 2.0 * (nr - j) as f32 / nr as f32 };
+            out.push(p, d.normalize(), body_uv(u * 0.5, v), PART_BODY, 0.0, [u, v, 0.0]);
+        }
+    }
+    for i in 0..ns {
+        for j in 0..nr {
+            let a = base + i * nr + j;
+            let b = base + i * nr + (j + 1) % nr;
+            let c = base + (i + 1) * nr + j;
+            let d = base + (i + 1) * nr + (j + 1) % nr;
+            let want = Vec3::from_array(out.verts[c as usize].nrm);
+            out.tri_facing(a, c, b, want);
+            out.tri_facing(b, c, d, want);
+        }
+    }
+    // Recompute mantle normals from the surface (the front tip is degenerate otherwise).
+    let at = |v: &Vec<FishVertex>, i: u32, j: u32| Vec3::from_array(v[(base + i.min(ns) * nr + j % nr) as usize].pos);
+    let mut normals = Vec::new();
+    for i in 0..=ns {
+        for j in 0..nr {
+            let du = at(&out.verts, (i + 1).min(ns), j) - at(&out.verts, i.saturating_sub(1), j);
+            let dt = at(&out.verts, i, j + 1) - at(&out.verts, i, j + nr - 1);
+            let mut n = dt.cross(du);
+            let radial = Vec3::from_array(out.verts[(base + i * nr + j) as usize].nrm);
+            if n.length_squared() < 1e-12 {
+                n = if i == 0 { Vec3::X } else { radial };
+            }
+            let n = n.normalize();
+            normals.push(if n.dot(radial + Vec3::X * 0.2) < 0.0 { -n } else { n });
+        }
+    }
+    for (k, n) in normals.into_iter().enumerate() {
+        out.verts[base as usize + k].nrm = n.to_array();
+    }
+
+    // Eight arms.
+    let (na, ring) = (22u32, 7u32);
+    for k in 0..OCTOPUS_ARMS {
+        let ang = TAU * (k as f32 + 0.5) / OCTOPUS_ARMS as f32;
+        let rd = Vec3::new(0.0, ang.cos(), ang.sin());
+        let splay = 0.75 + 0.5 * crate::util::hash2(k as i32, 3, 101);
+        let reach = 0.96 + 0.08 * crate::util::hash2(k as i32, 5, 101);
+        let center = |t: f32| -> Vec3 {
+            let x = lerp(-0.035, -0.5 * reach, t);
+            let out_r = 0.055 + 0.13 * splay * t.powf(0.8) - 0.035 * t.powi(3);
+            Vec3::new(x, 0.0, 0.0) + rd * out_r
+        };
+        let abase = out.verts.len() as u32;
+        for i in 0..=na {
+            let t = i as f32 / na as f32;
+            let c = center(t);
+            let tangent = (center((t + 0.01).min(1.0)) - center((t - 0.01).max(0.0))).normalize();
+            let n1 = (rd - tangent * rd.dot(tangent)).normalize();
+            let n2 = tangent.cross(n1).normalize();
+            let r = lerp(0.034, 0.0045, t.powf(0.8));
+            for j in 0..ring {
+                let phi = TAU * j as f32 / ring as f32;
+                let d = n1 * phi.cos() + n2 * phi.sin();
+                // v: 0 on the outer (aboral) side, 1 on the sucker side facing the axis.
+                let vv = (1.0 - phi.cos()) * 0.5;
+                out.push(c + d * r, d, body_uv(0.5 + 0.5 * t, vv), PART_BODY, t.max(0.002), [t, ang, k as f32]);
+            }
+        }
+        for i in 0..na {
+            for j in 0..ring {
+                let a = abase + i * ring + j;
+                let b = abase + i * ring + (j + 1) % ring;
+                let c = abase + (i + 1) * ring + j;
+                let d = abase + (i + 1) * ring + (j + 1) % ring;
+                let want = Vec3::from_array(out.verts[a as usize].nrm);
+                out.tri_facing(a, c, b, want);
+                out.tri_facing(b, c, d, want);
+            }
+        }
+        // Close the tip.
+        let tip = center(1.0) + (center(1.0) - center(0.98)).normalize() * 0.004;
+        let tv = out.push(tip, (tip - center(0.98)).normalize(), body_uv(1.0, 0.5), PART_BODY, 1.0, [1.0, ang, k as f32]);
+        let last = abase + na * ring;
+        for j in 0..ring {
+            let want = (tip - center(0.98)).normalize();
+            out.tri_facing(tv, last + j, last + (j + 1) % ring, want);
+        }
+    }
+
+    // Eyes high on the sides of the head, just ahead of the arm crown.
+    for side in [1.0f32, -1.0] {
+        let axis = Vec3::new(0.2, 0.55, side).normalize();
+        let p = Vec3::new(0.06, 0.05, side * 0.07);
+        eye_sphere(&mut out, p - axis * (sp.eye.r * 0.35), axis, sp.eye.r, 70.0, 0.9);
     }
     finish(out, [0.0, 0.0, 0.0, 0.0])
 }

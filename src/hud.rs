@@ -32,6 +32,8 @@ pub enum ToastKind {
     Left,
     /// Program büyüyüp balinaya dönüştü.
     Grew,
+    /// Fleet fork: unusual network traffic.
+    Alarm,
 }
 
 const TOAST_LIFE: f32 = 5.5;
@@ -149,6 +151,10 @@ fn belly(id: SpeciesId) -> f32 {
         SpeciesId::Shark => 0.14,
         SpeciesId::Whale => 0.14,
         SpeciesId::Manta => 0.08,
+        SpeciesId::Chromis => 0.22,
+        // The lionfish's pelvic fins and the octopus's arms reach below the body.
+        SpeciesId::Lionfish => 0.3,
+        SpeciesId::Octopus => 0.24,
     }
 }
 
@@ -263,6 +269,71 @@ impl Hud {
         self.draw_help(p, v);
         self.draw_notice(p, v);
         self.draw_tooltip(p, flags, v);
+        self.draw_legend(p, v);
+    }
+
+    /// Fleet fork: hovering the clay pot explains what everything in the tank means.
+    fn draw_legend(&self, p: &mut Painter, v: &View) {
+        let fade = v.world.pot_hover;
+        if fade < 0.05 {
+            return;
+        }
+        // Fleet fork: (label, text); a row without a label continues the one above.
+        const ROWS: &[(Option<Msg>, Msg)] = &[
+            (Some(Msg::LgFishK), Msg::LgFishV),
+            (Some(Msg::LgSpeciesK), Msg::LgSpeciesV),
+            (Some(Msg::LgSizeK), Msg::LgSizeV),
+            (Some(Msg::LgSpeedK), Msg::LgSpeedV),
+            (Some(Msg::LgFlagK), Msg::LgFlagV),
+            (Some(Msg::LgCountK), Msg::LgCountV),
+            (Some(Msg::LgRedK), Msg::LgRedV),
+            (Some(Msg::LgLionK), Msg::LgLionV),
+            (Some(Msg::LgLionSizeK), Msg::LgLionSizeV),
+            (Some(Msg::LgClearK), Msg::LgClearV),
+            (Some(Msg::LgDeadK), Msg::LgDeadV),
+            (Some(Msg::LgBurstK), Msg::LgBurstV),
+            (Some(Msg::LgSandK), Msg::LgSandV),
+            (Some(Msg::LgPanelK), Msg::LgPanelV),
+            (Some(Msg::LgLeftK), Msg::LgLeftV),
+            (Some(Msg::LgMiddleK), Msg::LgMiddleV),
+            (Some(Msg::LgHoverK), Msg::LgHoverV),
+            (Some(Msg::LgSettingsK), Msg::LgSettingsV),
+            (Some(Msg::LgWindowK), Msg::LgWindowV),
+            (None, Msg::LgWindowV2),
+            (Some(Msg::LgKeysK), Msg::LgKeysV),
+            (None, Msg::LgKeysV2),
+        ];
+        let s = v.scale;
+        let (big, small) = (16.5 * s, 12.5 * s);
+        let pad = 14.0 * s;
+        let row = p.line_height(small) + 4.0 * s;
+        let title = self.t(Msg::LegendTitle);
+        let key_w = ROWS.iter().filter_map(|r| r.0).map(|m| p.measure(small, true, self.t(m))).fold(0.0f32, f32::max) + 14.0 * s;
+        let text_w = ROWS.iter().map(|r| p.measure(small, false, self.t(r.1))).fold(0.0f32, f32::max);
+        let width = (key_w + text_w).max(p.measure(big, true, title)) + pad * 2.0;
+        let height = pad + p.line_height(big) + 10.0 * s + row * ROWS.len() as f32 + pad - 4.0 * s;
+        let anchor = v.cursor.unwrap_or((v.w * 0.3, v.h * 0.8));
+        let mut x = anchor.0 + 20.0 * s;
+        let mut y = anchor.1 - height - 16.0 * s;
+        if x + width > v.w - 8.0 {
+            x = anchor.0 - width - 20.0 * s;
+        }
+        if y < 8.0 {
+            y = anchor.1 + 22.0 * s;
+        }
+        let (x, y) = (x.max(8.0), y.min(v.h - height - 8.0).max(8.0));
+        card(p, x, y, width, height, s);
+        let mut cy = y + pad - 3.0 * s;
+        p.text(x + pad, cy, big, true, rgba(WHITE, fade), title);
+        cy += p.line_height(big) + 10.0 * s;
+        for (k, t) in ROWS {
+            if let Some(k) = k {
+                let col = if *k == Msg::LgRedK { RED } else { WARM };
+                p.text(x + pad, cy, small, true, rgba(col, 0.98 * fade), self.t(*k));
+            }
+            p.text(x + pad + key_w, cy, small, false, rgba(WHITE, 0.95 * fade), self.t(*t));
+            cy += row;
+        }
     }
 
     fn title_of(f: &Fish) -> &str {
@@ -584,8 +655,16 @@ impl Hud {
         let e = &f.info;
 
         let title = Self::title_of(f).to_string();
-        let mut sub = e.name.clone();
-        if e.category == Category::SystemHost {
+        // Fleet fork: worker laptops show machine figures instead of process ones.
+        let fleet = e.fleet.as_deref();
+        let dead = fleet.map(|x| !x.online).unwrap_or(false);
+        let show_traffic = (e.net_bps.is_some() || fleet.is_some()) && !dead;
+        let show_temp = fleet.map(|x| x.online && x.cpu_temp_c.is_some()).unwrap_or(false);
+        let show_conns = fleet.is_none();
+        let rows_n = 2 + show_traffic as usize + show_temp as usize + show_conns as usize + dead as usize;
+        let mut sub = if fleet.is_some() { self.t(Msg::FleetMachine).to_string() } else { e.name.clone() };
+        if fleet.is_some() {
+        } else if e.category == Category::SystemHost {
             sub.push_str(&format!("  ·  PID {}", e.pid));
         } else if e.procs > 1 {
             sub.push_str(&format!("  ·  {}", lang::fill(self.t(Msg::ProcessCount), &[&e.procs.to_string()])));
@@ -595,11 +674,11 @@ impl Hud {
         let (big, small) = (16.5 * s, 12.5 * s);
         let pad = 14.0 * s;
         let row = p.line_height(small);
-        let label_w = [Msg::Connections, Msg::Cpu, Msg::Memory].into_iter().map(|m| p.measure(small, false, self.t(m))).fold(0.0f32, f32::max) + 16.0 * s;
+        let label_w = [Msg::Connections, Msg::Cpu, Msg::Memory, Msg::Traffic, Msg::CpuTemp].into_iter().map(|m| p.measure(small, false, self.t(m))).fold(0.0f32, f32::max) + 16.0 * s;
         let width = (p.measure(big, true, &title)).max(p.measure(small, false, &sub)).max(label_w + 150.0 * s).max(236.0 * s) + pad * 2.0;
         let flags_h = if e.countries.is_empty() { 0.0 } else { 24.0 * s + 8.0 * s };
         let names_h = if e.countries.is_empty() { 0.0 } else { row };
-        let height = pad + p.line_height(big) + row + 10.0 * s + (row + 5.0 * s) * 3.0 + flags_h + names_h + pad - 4.0 * s;
+        let height = pad + p.line_height(big) + row + 10.0 * s + (row + 5.0 * s) * rows_n as f32 + flags_h + names_h + pad - 4.0 * s;
 
         // İmlecin sağ altına; ekrandan taşarsa öbür yana alınır.
         let anchor = v.cursor.or_else(|| v.cam.project(f.pos, v.w, v.h).map(|q| (q.0.x, q.0.y))).unwrap_or((v.w * 0.5, v.h * 0.5));
@@ -626,7 +705,11 @@ impl Hud {
         p.rect(x + pad, cy - 5.0 * s, width - pad * 2.0, 1.0, 0.0, rgba(0xFFFFFF, 0.14));
 
         let value_x = x + pad + label_w;
-        let total = v.world.snapshot.mem_total_gb * 1024.0;
+        let total = match fleet.and_then(|x| x.mem_total_gb) {
+            Some(gb) => gb * 1024.0,
+            None if fleet.is_some() => 0.0,
+            None => v.world.snapshot.mem_total_gb * 1024.0,
+        };
         let share = if total > 0.0 { e.mem_mb / total * 100.0 } else { 0.0 };
         p.text(x + pad, cy, small, false, rgba(DIM, 0.95), self.t(Msg::Memory));
         let w1 = p.text(value_x, cy, small, true, rgba(WHITE, 0.98), &self.mem(e.mem_mb));
@@ -640,10 +723,41 @@ impl Hud {
         bar(p, bx, cy + row * 0.5 - 2.0 * s, (x + width - pad - bx).max(20.0), 4.0 * s, frac.sqrt(), load_color(frac * 2.0));
         cy += row + 5.0 * s;
 
-        p.text(x + pad, cy, small, false, rgba(DIM, 0.95), self.t(Msg::Connections));
-        let conns = if e.conns == 0 { self.t(Msg::NoConnections).to_string() } else { e.conns.to_string() };
-        p.text(value_x, cy, small, true, rgba(WHITE, if e.conns == 0 { 0.6 } else { 0.98 }), &conns);
-        cy += row + 5.0 * s + 3.0 * s;
+        if show_traffic {
+            p.text(x + pad, cy, small, false, rgba(DIM, 0.95), self.t(Msg::Traffic));
+            let text = match (fleet.and_then(|x| x.rx_bps), fleet.and_then(|x| x.tx_bps), e.net_bps) {
+                (Some(rx), Some(tx), _) => format!("↓ {}  ↑ {}", crate::app::fmt_rate(rx), crate::app::fmt_rate(tx)),
+                (_, _, Some(b)) => crate::app::fmt_rate(b),
+                _ => "–".to_string(),
+            };
+            p.text(value_x, cy, small, true, rgba(if f.alarm > 0.0 { RED } else { WHITE }, 0.98), &text);
+            cy += row + 5.0 * s;
+        }
+        if show_temp {
+            let fl = fleet.unwrap();
+            p.text(x + pad, cy, small, false, rgba(DIM, 0.95), self.t(Msg::CpuTemp));
+            let mut text = format!("{:.0} °C", fl.cpu_temp_c.unwrap_or(0.0));
+            if let Some(w) = fl.cpu_w {
+                text.push_str(&format!("  ·  {:.0} W", w));
+            }
+            if let Some(g) = fl.gpu_pct {
+                text.push_str(&format!("  ·  GPU {:.0}%", g));
+            }
+            p.text(value_x, cy, small, true, rgba(WHITE, 0.98), &text);
+            cy += row + 5.0 * s;
+        }
+        if show_conns {
+            p.text(x + pad, cy, small, false, rgba(DIM, 0.95), self.t(Msg::Connections));
+            let conns = if e.conns == 0 { self.t(Msg::NoConnections).to_string() } else { e.conns.to_string() };
+            p.text(value_x, cy, small, true, rgba(WHITE, if e.conns == 0 { 0.6 } else { 0.98 }), &conns);
+            cy += row + 5.0 * s;
+        }
+        if dead {
+            let since = fleet.and_then(|x| x.offline_since.clone()).unwrap_or_default();
+            p.text(x + pad, cy, small, true, rgba(RED, 0.98), &lang::fill(self.t(Msg::OfflineSince), &[&since]));
+            cy += row + 5.0 * s;
+        }
+        cy += 3.0 * s;
 
         if !e.countries.is_empty() {
             let items = self.flag_layout(p, x + pad, 24.0 * s, &e.countries, 6, width - pad * 2.0 - 26.0 * s, s);
@@ -681,6 +795,7 @@ impl Hud {
                 ToastKind::Joined => ("+", GREEN),
                 ToastKind::Left => ("–", RED),
                 ToastKind::Grew => ("↑", WARM),
+                ToastKind::Alarm => ("!", RED),
             };
             p.rect(x + 6.0 * s, y + 5.0 * s, h - 10.0 * s, h - 10.0 * s, h, rgba(color, 0.9 * alpha));
             let sw = p.measure(px, true, sign);
@@ -745,6 +860,8 @@ mod tests {
             conns: countries.iter().map(|c| c.1).sum(),
             countries,
             fresh: Vec::new(),
+            net_bps: None,
+            fleet: None,
         }
     }
 

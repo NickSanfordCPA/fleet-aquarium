@@ -18,9 +18,13 @@ pub enum SpeciesId {
     Shark,
     Whale,
     Manta,
+    // Fleet fork: worker laptops.
+    Chromis,
+    Lionfish,
+    Octopus,
 }
 
-pub const ALL_SPECIES: [SpeciesId; 11] = [
+pub const ALL_SPECIES: [SpeciesId; 14] = [
     SpeciesId::Sardine,
     SpeciesId::Bream,
     SpeciesId::Clown,
@@ -32,6 +36,9 @@ pub const ALL_SPECIES: [SpeciesId; 11] = [
     SpeciesId::Shark,
     SpeciesId::Whale,
     SpeciesId::Manta,
+    SpeciesId::Chromis,
+    SpeciesId::Lionfish,
+    SpeciesId::Octopus,
 ];
 
 impl SpeciesId {
@@ -54,6 +61,9 @@ impl SpeciesId {
             SpeciesId::Shark => Msg::FishShark,
             SpeciesId::Whale => Msg::FishWhale,
             SpeciesId::Manta => Msg::FishManta,
+            SpeciesId::Chromis => Msg::FishChromis,
+            SpeciesId::Lionfish => Msg::FishLionfish,
+            SpeciesId::Octopus => Msg::FishOctopus,
         }
     }
 }
@@ -85,6 +95,8 @@ pub enum SwimMode {
     DorsoVentral = 1,
     /// Vatoz: kanat çırpar.
     Ray = 2,
+    /// Fleet fork: octopus. The mantle breathes and the eight trailing arms wave out of phase.
+    Octopus = 3,
 }
 
 #[derive(Clone, Debug)]
@@ -286,6 +298,9 @@ pub fn species(id: SpeciesId) -> Species {
         SpeciesId::Shark => shark(),
         SpeciesId::Whale => whale(),
         SpeciesId::Manta => manta(),
+        SpeciesId::Chromis => chromis(),
+        SpeciesId::Lionfish => lionfish(),
+        SpeciesId::Octopus => octopus(),
     }
 }
 
@@ -607,6 +622,104 @@ fn manta() -> Species {
         swim: SwimSpec { mode: SwimMode::Ray, wavelength: 2.4, tail_amp: 0.3, env: [0.0, 0.0, 1.0], pivot: 0.4, stride: 0.9, fin_ripple: 0.0, caudal_lag: 0.0, pect_amp: 0.0 },
         mat: MaterialSpec { silver: 0.03, rough: 0.5, irid: 0.0, scale_bump: 0.0, fin_translucency: 0.0, iris: [0.25, 0.22, 0.2], pupil: 0.6 },
         beh: BehaviorSpec { base_len: 2.4, min_scale: 0.6, max_scale: 2.2, speed_idle: 0.2, speed_max: 0.8, turn_rate: 1.2, y_range: (0.3, 0.85), z_range: (-12.0, -1.0), timid: 0.0, predator: false, schooling: 0.0 },
+        scales: ScaleSpec { count: 0.0, start_u: 0.3 },
+        gill_u: 0.0,
+        tex_size: 1024,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fleet fork: worker-laptop species
+// ---------------------------------------------------------------------------
+
+/// "Colored fish": a plain, pale, oval damselfish. Its texture is nearly neutral so the per-machine
+/// tint reads as the fish's colour.
+fn chromis() -> Species {
+    Species {
+        id: SpeciesId::Chromis,
+        body: BodySpec {
+            dorsal: cv(&[(0.0, 0.0), (0.03, 0.04), (0.10, 0.11), (0.22, 0.17), (0.38, 0.19), (0.55, 0.175), (0.72, 0.125), (0.86, 0.07), (0.95, 0.048), (1.0, 0.046)]),
+            ventral: cv(&[(0.0, 0.0), (0.03, 0.03), (0.10, 0.085), (0.22, 0.14), (0.38, 0.165), (0.55, 0.155), (0.72, 0.115), (0.86, 0.065), (0.95, 0.045), (1.0, 0.044)]),
+            width: cv(&[(0.0, 0.0), (0.04, 0.035), (0.12, 0.065), (0.28, 0.085), (0.45, 0.083), (0.65, 0.06), (0.85, 0.03), (1.0, 0.012)]),
+            pinch: 0.35,
+            stations: 40,
+            ring: 18,
+        },
+        median: vec![
+            MedianFin { na: 20, ..median(TILE_DORSAL, PART_DORSAL, 0.26, 0.84, false, &[(0.0, 0.03), (0.1, 0.08), (0.5, 0.075), (0.8, 0.1), (0.94, 0.08), (1.0, 0.03)], (25.0, 55.0)) },
+            median(TILE_ANAL, PART_ANAL, 0.60, 0.84, true, &[(0.0, 0.03), (0.3, 0.09), (0.75, 0.09), (1.0, 0.035)], (25.0, 55.0)),
+        ],
+        caudal: Some(caudal(&[(0.0, 0.27), (0.12, 0.25), (0.3, 0.15), (0.5, 0.1), (0.7, 0.15), (0.88, 0.25), (1.0, 0.27)], (40.0, 40.0))),
+        paired: vec![
+            paired(TILE_PECTORAL, PART_PECT_FAN, 0.28, 105.0, 28.0, 18.0, (-25.0, 32.0), &[(0.0, 0.12), (0.35, 0.22), (0.7, 0.18), (1.0, 0.1)], 0.0),
+            paired(TILE_PELVIC, PART_PELVIC, 0.35, 165.0, 15.0, 52.0, (-15.0, 25.0), &[(0.0, 0.13), (0.5, 0.12), (1.0, 0.06)], 0.0),
+        ],
+        eye: EyeSpec { u: 0.11, y: 0.05, r: 0.024 },
+        swim: SwimSpec { mode: SwimMode::Lateral, wavelength: 0.95, tail_amp: 0.1, env: CARANGIFORM, pivot: 0.3, stride: 0.55, fin_ripple: 0.007, caudal_lag: 0.75, pect_amp: 0.55 },
+        mat: MaterialSpec { silver: 0.07, rough: 0.4, irid: 0.1, scale_bump: 0.6, fin_translucency: 0.45, iris: [0.55, 0.6, 0.65], pupil: 0.58 },
+        beh: BehaviorSpec { base_len: 1.5, min_scale: 0.6, max_scale: 1.8, speed_idle: 0.35, speed_max: 2.4, turn_rate: 2.8, y_range: (0.2, 0.8), z_range: (-6.0, 3.5), timid: 0.0, predator: false, schooling: 0.0 },
+        scales: ScaleSpec { count: 58.0, start_u: 0.24 },
+        gill_u: 0.24,
+        tex_size: 1024,
+    }
+}
+
+/// "Unique fish": a lionfish. Maroon and cream bands, tall venomous dorsal spines and huge
+/// feathered pectoral fans; it hovers more than it swims.
+fn lionfish() -> Species {
+    Species {
+        id: SpeciesId::Lionfish,
+        body: BodySpec {
+            dorsal: cv(&[(0.0, 0.01), (0.03, 0.045), (0.10, 0.1), (0.22, 0.14), (0.38, 0.15), (0.55, 0.13), (0.72, 0.095), (0.86, 0.06), (0.95, 0.045), (1.0, 0.043)]),
+            ventral: cv(&[(0.0, 0.01), (0.03, 0.05), (0.10, 0.1), (0.22, 0.13), (0.38, 0.135), (0.55, 0.12), (0.72, 0.085), (0.86, 0.055), (0.95, 0.043), (1.0, 0.042)]),
+            width: cv(&[(0.0, 0.0), (0.04, 0.04), (0.12, 0.075), (0.28, 0.09), (0.45, 0.085), (0.65, 0.06), (0.85, 0.03), (1.0, 0.013)]),
+            pinch: 0.25,
+            stations: 44,
+            ring: 20,
+        },
+        median: vec![
+            // Spiny dorsal: few, long, widely spaced spines with little membrane between them.
+            MedianFin { na: 26, nb: 6, curl: 4.0, ..median(TILE_DORSAL, PART_DORSAL, 0.16, 0.56, false, &[(0.0, 0.2), (0.12, 0.42), (0.3, 0.4), (0.55, 0.32), (0.8, 0.2), (1.0, 0.1)], (12.0, 38.0)) },
+            median(TILE_DORSAL2, PART_DORSAL, 0.58, 0.86, false, &[(0.0, 0.08), (0.3, 0.14), (0.7, 0.13), (1.0, 0.05)], (30.0, 55.0)),
+            median(TILE_ANAL, PART_ANAL, 0.62, 0.84, true, &[(0.0, 0.05), (0.35, 0.13), (0.75, 0.12), (1.0, 0.04)], (30.0, 55.0)),
+        ],
+        caudal: Some(caudal(&[(0.0, 0.2), (0.25, 0.25), (0.5, 0.26), (0.75, 0.25), (1.0, 0.2)], (34.0, 34.0))),
+        paired: vec![
+            // Huge feathered pectoral fans: the lionfish's signature.
+            PairedFin { na: 16, nb: 8, ..paired(TILE_PECTORAL, PART_PECT_FAN, 0.27, 115.0, 48.0, 28.0, (-55.0, 70.0), &[(0.0, 0.3), (0.25, 0.48), (0.55, 0.55), (0.8, 0.45), (1.0, 0.3)], 0.0) },
+            paired(TILE_PELVIC, PART_PELVIC, 0.33, 165.0, 18.0, 55.0, (-15.0, 25.0), &[(0.0, 0.2), (0.5, 0.22), (1.0, 0.12)], 0.0),
+        ],
+        eye: EyeSpec { u: 0.1, y: 0.055, r: 0.026 },
+        swim: SwimSpec { mode: SwimMode::Lateral, wavelength: 1.0, tail_amp: 0.07, env: CARANGIFORM, pivot: 0.3, stride: 0.45, fin_ripple: 0.012, caudal_lag: 0.8, pect_amp: 0.3 },
+        mat: MaterialSpec { silver: 0.05, rough: 0.46, irid: 0.05, scale_bump: 0.35, fin_translucency: 0.55, iris: [0.75, 0.35, 0.2], pupil: 0.58 },
+        beh: BehaviorSpec { base_len: 1.5, min_scale: 0.6, max_scale: 1.8, speed_idle: 0.16, speed_max: 1.3, turn_rate: 2.0, y_range: (0.15, 0.6), z_range: (-6.0, 3.5), timid: 0.0, predator: false, schooling: 0.0 },
+        scales: ScaleSpec { count: 0.0, start_u: 0.3 },
+        gill_u: 0.27,
+        tex_size: 1024,
+    }
+}
+
+/// Octopus: the mesh is built separately (meshgen::octopus). Length runs from the front of the
+/// mantle (+0.5, the end that leads when it jets) to the arm tips (-0.5).
+fn octopus() -> Species {
+    Species {
+        id: SpeciesId::Octopus,
+        body: BodySpec {
+            dorsal: cv(&[(0.0, 0.05), (0.2, 0.15), (0.45, 0.1), (1.0, 0.01)]),
+            ventral: cv(&[(0.0, 0.05), (0.2, 0.12), (0.45, 0.08), (1.0, 0.01)]),
+            width: cv(&[(0.0, 0.05), (0.2, 0.13), (0.45, 0.09), (1.0, 0.01)]),
+            pinch: 0.0,
+            stations: 20,
+            ring: 16,
+        },
+        median: vec![],
+        caudal: None,
+        paired: vec![],
+        eye: EyeSpec { u: 0.4, y: 0.06, r: 0.03 },
+        // tail_amp = arm sweep (model units); pivot = where turning starts to bend the arms.
+        swim: SwimSpec { mode: SwimMode::Octopus, wavelength: 1.0, tail_amp: 0.07, env: [0.0, 0.0, 1.0], pivot: 0.45, stride: 0.9, fin_ripple: 0.0, caudal_lag: 0.0, pect_amp: 0.0 },
+        mat: MaterialSpec { silver: 0.02, rough: 0.38, irid: 0.0, scale_bump: 0.8, fin_translucency: 0.0, iris: [0.85, 0.72, 0.35], pupil: 0.45 },
+        beh: BehaviorSpec { base_len: 2.3, min_scale: 0.6, max_scale: 1.8, speed_idle: 0.14, speed_max: 1.1, turn_rate: 1.7, y_range: (0.05, 0.45), z_range: (-7.0, 3.0), timid: 0.0, predator: false, schooling: 0.0 },
         scales: ScaleSpec { count: 0.0, start_u: 0.3 },
         gill_u: 0.0,
         tex_size: 1024,
