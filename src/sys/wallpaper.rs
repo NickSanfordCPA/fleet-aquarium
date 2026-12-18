@@ -140,6 +140,32 @@ pub fn attach(hwnd: HWND, rect: (i32, i32, i32, i32), prefer: Option<Strategy>) 
     }
 }
 
+/// Fleet fork: puts an attached window back on `rect` (screen coordinates) if it has drifted.
+/// The window's position is stored relative to the desktop layer it is a child of, and Explorer
+/// moves and resizes that layer when the virtual desktop's top-left corner changes (a monitor
+/// added, removed or rearranged). The target monitor's own rectangle can stay the same while the
+/// window ends up off screen, so the window's real screen rectangle is what gets checked.
+/// Returns true if it had to move the window.
+pub fn keep_in_place(hwnd: HWND, rect: (i32, i32, i32, i32)) -> bool {
+    unsafe {
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(hwnd, &mut r) == 0 {
+            return false;
+        }
+        if (r.left, r.top, r.right - r.left, r.bottom - r.top) == rect {
+            return false;
+        }
+        let parent = GetParent(hwnd);
+        if parent.is_null() {
+            return false;
+        }
+        let mut origin = POINT { x: rect.0, y: rect.1 };
+        ScreenToClient(parent, &mut origin);
+        SetWindowPos(hwnd, null_mut(), origin.x, origin.y, rect.2, rect.3, SWP_NOZORDER | SWP_NOACTIVATE);
+        true
+    }
+}
+
 /// Pencereyi masaüstü katmanından hemen ayırır. Pencerenin yok edilmesi olay döngüsüne
 /// bırakıldığı için (ve uygulama kapanırken hiç gerçekleşmeyebildiği için) son kare
 /// masaüstünde asılı kalmasın diye önce gizlenir ve bağı koparılır.

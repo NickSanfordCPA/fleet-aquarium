@@ -823,6 +823,8 @@ struct App {
     middle_tap: Tap,
     saver_origin: Option<(f64, f64)>,
     check_t: Instant,
+    /// Fleet fork: last wallpaper placement check.
+    place_t: Instant,
     covered: bool,
     selftest_done: bool,
     /// Öz sınama: (katman, bölge, akvaryumdan önceki görüntü).
@@ -899,6 +901,7 @@ impl App {
             middle_tap: Tap::default(),
             saver_origin: None,
             check_t: now,
+            place_t: now,
             covered: false,
             selftest_done: false,
             before: None,
@@ -1079,6 +1082,9 @@ impl App {
         if layout.rect != win.rect || layout.parts != win.parts {
             note!("ekran düzeni değişti: duvar kâğıdı {:?} alanına yeniden yerleşiyor", "the screen layout changed: moving the wallpaper to {:?}", layout.rect);
             self.switch(el, Mode::Wallpaper);
+        } else if wallpaper::keep_in_place(win.hwnd as _, win.rect) {
+            // Fleet fork: same screens, but the desktop layer moved under the window.
+            note!("ekran düzeni değişti: duvar kâğıdı yerine geri taşındı", "the screen layout changed: wallpaper moved back into place");
         }
     }
 
@@ -1251,6 +1257,20 @@ impl App {
     }
 
     /// Duvar kâğıdı modunda pencere fare almaz: imleç ve tıklamalar yoklanır.
+    /// Fleet fork: once a second, put the wallpaper back if a display change left it stranded off
+    /// screen (see `wallpaper::keep_in_place`). Runs during the idle pause too, so a layout change
+    /// while the user is away is fixed before they come back.
+    fn keep_wallpaper_in_place(&mut self, now: Instant) {
+        if self.mode != Mode::Wallpaper || now.duration_since(self.place_t) < Duration::from_millis(1000) {
+            return;
+        }
+        self.place_t = now;
+        let Some(win) = &self.win else { return };
+        if wallpaper::keep_in_place(win.hwnd as _, win.rect) {
+            note!("duvar kâğıdı yerinden kaymış, geri taşındı: {:?}", "the wallpaper had drifted; moved back to {:?}", win.rect);
+        }
+    }
+
     fn poll_desktop_input(&mut self, now: Instant) {
         let Some(win) = &self.win else { return };
         let (hwnd, rect) = (win.hwnd, win.rect);
@@ -1316,6 +1336,7 @@ impl App {
                 core.gpu.device.destroy();
             }
         }
+        self.keep_wallpaper_in_place(now);
         // Fleet fork: idle pause. With no keyboard or mouse input for `idle_pause` seconds nothing
         // is simulated or drawn: the last frame stays on screen and the GPU and CPU package can
         // drop to idle (on a test laptop a steady animation kept the CPU package about 7 W above idle).
